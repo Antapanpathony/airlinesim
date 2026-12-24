@@ -28,20 +28,19 @@ HOW TO PLAY
    • Purchase aircraft available in your starting year
    • Assign aircraft to routes; sell old jets for upgrade cash
 
-3. ROUTES TAB  (or click cities on the MAP)
-   • Open routes between any two of 52 world airports
-   • Set ticket prices — lower prices attract more passengers
+3. MAP — click a city to see its best routes and open one
+   ROUTES TAB — how full each route is, what it earns, ticket prices
+   • Passengers compare your fares with the going rate and your rivals
    • Each active route needs at least one assigned aircraft
 
-4. NEXT QUARTER button
-   • Advances time by 3 months
-   • Revenue = passengers × ticket price × load-factor bonus
-   • Costs  = aircraft operating costs + overhead
-   • Historical events (WWII, oil crises, COVID, etc.) trigger
-     automatically in the correct year, affecting your business
+4. TIME runs by itself. SPACE pauses, keys 1 to 5 set the speed.
+   • Historical events (WWII, oil crises, COVID, etc.) arrive in the
+     right year and move demand and fuel prices for months or years
 
-5. FINANCE TAB — track profit/loss, net worth, financial history
-6. NEWS TAB    — full event log + aviation timeline
+5. RIVALS TAB  — the league table; buy a rival for its fleet and routes
+6. FINANCE TAB — profit/loss, net worth, bank loans
+7. RESEARCH TAB — cabin classes, auto-pricing and more
+8. NEWS TAB    — full event log + aviation timeline
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 AIRCRAFT ERAS
@@ -63,7 +62,7 @@ MAP CONTROLS
 
   Left-click + drag    Pan the map
   Scroll wheel         Zoom in / out
-  Click a city dot     Auto-fill route origin / destination
+  Click a city dot     See its best routes and open one
   Hover a city         Show city name label
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -71,4 +70,5 @@ SAVE / LOAD
 
   Click  💾 Save  in the top bar at any time.
   Click  📂 Load Game  from the main menu to resume.
-  Save file: airline_empire/save.json
+  The game also autosaves every January and when you leave.
+  Save files: save.json and autosave.json, next to main.py

@@ -1,11 +1,14 @@
-"""Game panels: Fleet, Routes, Finance, Events, Research"""
+"""Game panels: Fleet, Routes, Rivals, Finance, Events, Research"""
 import tkinter as tk
 from tkinter import ttk, messagebox
-import math
+
+import economy
+import rivals as rv
+from data import AIRCRAFT_DB, CITY_DICT, CITIES, get_aircraft, in_range
+from engine import (GameEngine, HISTORICAL_EVENTS, RESEARCH_PROJECTS, CABIN_MULTIPLIERS,
+                    CABIN_DISPLAY_NAMES, CABIN_SEAT_SIZES, list_price, on_sale,
+                    production_end, resale_value)
 from ui_theme import *
-from data import AIRCRAFT_DB, CITY_DICT, CITIES, get_aircraft, available_aircraft
-from engine import (GameEngine, RESEARCH_PROJECTS, CABIN_MULTIPLIERS,
-                    CABIN_DISPLAY_NAMES, CABIN_DEMAND_FRACTIONS, CABIN_SEAT_SIZES)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # FLEET PANEL
@@ -18,6 +21,7 @@ class FleetPanel(tk.Frame):
         self.refresh_cb = refresh_cb
         self._hidden_aircraft: set = set()   # aircraft ids hidden from the market
         self._show_hidden = False
+        self._selected_ac = None
         self._build()
 
     def _build(self):
@@ -29,28 +33,36 @@ class FleetPanel(tk.Frame):
 
         cols = ('name','type','cabin','range','condition','route','age')
         self._fleet_tree = ttk.Treeview(left, columns=cols, show='headings',
-                                         selectmode='browse', style='Treeview')
-        hdrs = [('name','Aircraft',180),('type','Class',65),
-                ('cabin','Cabin Layout',120),('range','Range',90),
-                ('condition','Cond.',60),('route','Route',90),('age','Age',40)]
+                                         selectmode='extended', style='Treeview')
+        hdrs = [('name','Aircraft',150),('type','Class',58),
+                ('cabin','Cabin Layout',98),('range','Range',72),
+                ('condition','Cond.',46),('route','Route',82),('age','Age',34)]
         for col, hdr, w in hdrs:
             self._fleet_tree.heading(col, text=hdr)
             self._fleet_tree.column(col, width=w, anchor='center')
         self._fleet_tree.column('name', anchor='w')
 
-        # btn_row must be packed with side='bottom' BEFORE the tree claims all space
-        btn_row = tk.Frame(left, bg=BG2)
-        btn_row.pack(side='bottom', fill='x', padx=8, pady=4)
-        icon_btn(btn_row, '✈  Assign to Route', self._assign_route,
-                 color=ACCENT, font=F_SMALL).pack(side='left', padx=2)
-        icon_btn(btn_row, '⬛  Remove from Route', self._remove_route,
-                 color='#1a3050', font=F_SMALL).pack(side='left', padx=2)
-        icon_btn(btn_row, '🪑  Configure Cabin', self._configure_cabin,
-                 color='#1a4a2a', font=F_SMALL).pack(side='left', padx=2)
-        icon_btn(btn_row, '💛  Toggle Budget', self._toggle_budget,
-                 color='#4a3a00', font=F_SMALL).pack(side='left', padx=2)
-        icon_btn(btn_row, '💰  Sell Aircraft', self._sell_aircraft,
-                 color='#5a1a1a', font=F_SMALL).pack(side='left', padx=2)
+        # Buttons must be packed with side='bottom' BEFORE the tree claims all space
+        rows = tk.Frame(left, bg=BG2)
+        rows.pack(side='bottom', fill='x', padx=8, pady=4)
+        for actions in (
+            [('✈  Assign to Route', self._assign_route, ACCENT),
+             ('⬛  Take off Route', self._remove_route, '#1a3050'),
+             ('🪑  Cabin', self._configure_cabin, '#1a4a2a'),
+             ('💛  Budget', self._toggle_budget, '#4a3a00')],
+            [('🔧  Overhaul', self._overhaul, '#1a4a2a'),
+             ('🔁  Replace with Market Pick', self._replace, ACCENT),
+             ('💰  Sell', self._sell_aircraft, '#5a1a1a'),
+             ('☑  Select Same Type', self._select_same, '#1a3050')],
+        ):
+            row = tk.Frame(rows, bg=BG2)
+            row.pack(fill='x', pady=1)
+            for text, cmd, color in actions:
+                icon_btn(row, text, cmd, color=color, font=F_SMALL, padx=9).pack(side='left', padx=2)
+        self._auto_btn = icon_btn(rows, '', self._toggle_auto, color=BG3, font=F_SMALL, padx=9)
+        self._auto_btn.pack(anchor='w', padx=2, pady=(3, 0))
+        tk.Label(rows, text='Shift-click or Ctrl-click to pick several aircraft at once.',
+                 fg=MUTED, bg=BG2, font=F_SMALL).pack(anchor='w', padx=2)
 
         sb = ttk.Scrollbar(left, orient='vertical', command=self._fleet_tree.yview)
         self._fleet_tree.configure(yscrollcommand=sb.set)
@@ -65,13 +77,18 @@ class FleetPanel(tk.Frame):
                                      fg=TEXT2, bg=BG3, font=F_SMALL, justify='left',
                                      wraplength=200)
         self._detail_lbl.pack(padx=10, pady=10, anchor='nw')
-        self._buy_btn = icon_btn(self._detail, '🛒  Purchase', self._buy_aircraft,
-                                  color=GREEN, font=F_SMALL)
-        self._buy_btn.pack(padx=10, pady=4, fill='x')
-        self._buy_btn.config(state='disabled')
+        self._buy_btns = {}
+        buy_row = tk.Frame(self._detail, bg=BG3)
+        buy_row.pack(padx=8, pady=4, fill='x')
+        for n in (1, 5, 20):
+            b = icon_btn(buy_row, f'Buy {n}', lambda n=n: self._buy_aircraft(n),
+                         color=GREEN, font=F_SMALL, padx=6)
+            b.pack(side='left', expand=True, fill='x', padx=2)
+            self._buy_btns[n] = b
+        self._update_buy_btns()
 
         # Right: marketplace (packed before left so it claims its fixed width first)
-        right = tk.Frame(self, bg=BG2, width=420)
+        right = tk.Frame(self, bg=BG2, width=492)
         right.pack(side='right', fill='both', padx=(2, 0))
         right.pack_propagate(False)
 
@@ -98,15 +115,16 @@ class FleetPanel(tk.Frame):
         cols2 = ('name','year','pax','range','speed','cost')
         self._market_tree = ttk.Treeview(right, columns=cols2, show='headings',
                                           selectmode='browse', style='Treeview')
-        hdrs2 = [('name','Aircraft',170),('year','Avail.',45),
-                 ('pax','Seats',50),('range','Range',75),
-                 ('speed','Speed',75),('cost','Cost',75)]
+        hdrs2 = [('name','Aircraft',160),('year','Avail.',45),
+                 ('pax','Seats',45),('range','Range',75),
+                 ('speed','Speed',75),('cost','Cost',65)]
         for col, hdr, w in hdrs2:
             self._market_tree.heading(col, text=hdr)
             self._market_tree.column(col, width=w, anchor='center')
         self._market_tree.column('name', anchor='w')
         self._market_tree.bind('<<TreeviewSelect>>', self._on_market_select)
-        self._market_tree.bind('<Button-3>', self._on_market_right_click)
+        for button in ('<Button-2>', '<Button-3>'):      # macOS calls the right button 2
+            self._market_tree.bind(button, self._on_market_right_click)
 
         sb2 = ttk.Scrollbar(right, orient='vertical', command=self._market_tree.yview)
         self._market_tree.configure(yscrollcommand=sb2.set)
@@ -116,59 +134,40 @@ class FleetPanel(tk.Frame):
         # Pack left LAST so expand=True only consumes remaining space after right panels claimed theirs
         left.pack(side='left', fill='both', expand=True, padx=(0, 2))
 
-        self._selected_ac = None
         self.refresh()
 
     def refresh(self):
         self._populate_fleet()
         self._populate_market()
+        self._show_details()
+        on = self.state.auto_overhaul
+        self._auto_btn.config(text=f'🔧  Auto-maintenance: {"ON" if on else "OFF"}',
+                              fg=GREEN if on else TEXT2)
 
     def _populate_fleet(self):
-        sel = self._fleet_tree.selection()
-        for item in self._fleet_tree.get_children():
-            self._fleet_tree.delete(item)
+        _short = {'economy': 'E', 'premium_economy': 'P', 'business': 'B',
+                  'first': 'F', 'supersonic_first': 'S'}
+        rows = []
         for owned in self.state.fleet:
             ac = get_aircraft(owned.ac_id)
-            cat = ac.category if ac else '?'
-            rng = f'{ac.range_km:,}km' if ac else '?'
-            cond = f'{owned.condition*100:.0f}%'
-            route = owned.assigned_route or '—'
-            age = self.state.year - owned.year_acquired
-            # Cabin layout summary: e.g. "💛E320 / B24 / F8" (💛 = budget mode)
-            cabin = owned.cabin_config or ({'economy': ac.passengers} if ac else {})
-            _short = {'economy': 'E', 'premium_economy': 'P', 'business': 'B',
-                      'first': 'F', 'supersonic_first': 'S'}
-            cabin_str = ' / '.join(
-                f'{_short.get(cls, cls[0].upper())}{seats}'
-                for cls, seats in cabin.items() if seats > 0
-            ) or '—'
+            # Cabin layout summary: e.g. "💛 E320 / B24 / F8" (💛 = budget mode)
+            cabin = owned.cabin_config or {'economy': ac.passengers}
+            cabin_str = ' / '.join(f'{_short.get(cls, "?")}{seats}'
+                                   for cls, seats in cabin.items() if seats > 0) or '—'
             if owned.is_budget:
                 cabin_str = '💛 ' + cabin_str
-            tag = 'good' if owned.condition > 0.7 else ('warn' if owned.condition > 0.4 else 'bad')
-            self._fleet_tree.insert('', 'end',
-                iid=str(owned.serial),
-                values=(owned.name, cat, cabin_str, rng, cond, route, age),
-                tags=(tag,))
+            tag = ('idle' if not owned.assigned_route else
+                   'good' if owned.condition > 0.4 else 'warn' if owned.condition > 0.2 else 'bad')
+            rows.append((owned.serial, (
+                owned.name, ac.category, cabin_str,
+                f'{ac.range_km:,}km' if ac.range_km > 0 else 'Orbital',
+                f'{owned.condition*100:.0f}%', owned.assigned_route or 'parked',
+                self.state.year - owned.year_acquired), tag))
+        sync_tree(self._fleet_tree, rows)
         self._fleet_tree.tag_configure('good', foreground=TEXT)
+        self._fleet_tree.tag_configure('idle', foreground=GOLD)
         self._fleet_tree.tag_configure('warn', foreground=ORANGE)
         self._fleet_tree.tag_configure('bad',  foreground=RED)
-        for iid in sel:
-            if self._fleet_tree.exists(iid):
-                self._fleet_tree.selection_set(iid)
-
-    @staticmethod
-    def _retirement_year(ac) -> int:
-        """Estimate the year a type was taken out of new production."""
-        # Pioneer/regional props: short production run
-        if ac.category == 'pioneer':
-            return ac.year + 20
-        if ac.category in ('regional', 'narrow', 'wide') and ac.year < 1950:
-            return ac.year + 30
-        if ac.year < 1970:
-            return ac.year + 40
-        if ac.year < 1990:
-            return ac.year + 45
-        return 9999  # modern types still in production
 
     def _hide_selected(self):
         sel = self._market_tree.selection()
@@ -201,245 +200,261 @@ class FleetPanel(tk.Frame):
         menu.tk_popup(event.x_root, event.y_root)
 
     def _populate_market(self):
-        sel = self._market_tree.selection()
-        for item in self._market_tree.get_children():
-            self._market_tree.delete(item)
         cat_filter = self._cat_var.get()
         year = self.state.year
-        for ac in AIRCRAFT_DB:
+        rows = []
+        for ac in sorted(AIRCRAFT_DB, key=lambda a: (a.year > year, a.year if a.year > year else -a.year)):
             if cat_filter != 'All' and ac.category != cat_filter:
                 continue
-            retired = self._retirement_year(ac) < year
-            hidden = ac.id in self._hidden_aircraft
-            # Retired planes: skip entirely (out of production)
-            if retired:
+            # Out of production, or too far off to plan for
+            if production_end(ac) < year or ac.year > year + 12:
                 continue
-            # Hidden planes: skip unless showing hidden
+            hidden = ac.id in self._hidden_aircraft
             if hidden and not self._show_hidden:
                 continue
             avail = ac.year <= year
-            if hidden:
-                tag = 'hidden'
-            elif avail:
-                tag = 'avail'
-            else:
-                tag = 'future'
-            yr_str = str(ac.year) if not avail else '✓'
+            price = list_price(ac, year)
+            tag = ('hidden' if hidden else 'future' if not avail else
+                   'avail' if price <= self.state.cash else 'dear')
             speed_str = f'M{ac.speed_kmh/1225:.1f}' if ac.speed_kmh > 1200 else f'{ac.speed_kmh}km/h'
-            self._market_tree.insert('', 'end', iid=ac.id,
-                values=(ac.name, yr_str, ac.passengers,
-                        f'{ac.range_km:,}km' if ac.range_km > 0 else 'Orbital',
-                        speed_str, money_str(ac.cost_m * 1_000_000)),
-                tags=(tag,))
+            rows.append((ac.id, (
+                ac.name, '✓' if avail else ac.year, ac.passengers,
+                f'{ac.range_km:,}km' if ac.range_km > 0 else 'Orbital',
+                speed_str, short_money(price)), tag))
+        sync_tree(self._market_tree, rows)
         self._market_tree.tag_configure('avail',  foreground=TEXT)
+        self._market_tree.tag_configure('dear',   foreground='#b0705f')
         self._market_tree.tag_configure('future', foreground=MUTED)
         self._market_tree.tag_configure('hidden', foreground='#5a3a5a')
-        for iid in sel:
-            if self._market_tree.exists(iid):
-                self._market_tree.selection_set(iid)
 
     def _on_market_select(self, event):
         sel = self._market_tree.selection()
-        if not sel:
-            return
-        ac_id = sel[0]
-        ac = get_aircraft(ac_id)
+        if sel:
+            self._selected_ac = get_aircraft(sel[0])
+            self._best_for = None
+            self._show_details()
+
+    def _show_details(self):
+        ac = self._selected_ac
+        self._update_buy_btns()
         if not ac:
             return
-        self._selected_ac = ac
-        avail = ac.year <= self.state.year
-        affordable = int(ac.cost_m * 1_000_000) <= self.state.cash
+        year = self.state.year
+        avail = ac.year <= year
         fuel_icons = {'jet':'⛽','avgas':'🛢','hydrogen':'💧','electric':'⚡','saf':'🌱','methane':'🔥'}
         fuel_icon = fuel_icons.get(ac.fuel_type, '⛽')
-        cat_icons = {'pioneer':'🪂','regional':'🛩','narrow':'✈','wide':'🛫',
-                     'supersonic':'🚀','future':'🔮'}
-        cat_icon = cat_icons.get(ac.category, '✈')
         speed_str = f'Mach {ac.speed_kmh/1225:.1f}' if ac.speed_kmh > 1200 else f'{ac.speed_kmh} km/h'
         range_str = 'Suborbital' if ac.range_km <= 0 else f'{ac.range_km:,} km'
-        status = '✅ Available' if avail else f'🔒 Available {ac.year}'
-        cost_color = GREEN if affordable else RED
-        sep = '─' * 28
+        status = '✅ On sale' if avail else f'🔒 Available {ac.year}'
+        # The forecast is the slow part, so only redo it once a month.
+        stamp = (ac.id, year, self.state.month)
+        if getattr(self, '_best_for', None) != stamp:
+            self._best_for = stamp
+            best = self.engine.airport_demand_info(self.state.hub_code, ac)[0] if avail else None
+            self._best_text = ''
+            if best and best['profit'] is not None:
+                self._best_text = (f'\n📈  Best from {self.state.hub_code}: {best["dest"]}\n'
+                                   f'     about {short_money(best["profit"])}/month\n')
         details = (
-            f'{cat_icon} {ac.name}\n'
-            f'{sep}\n'
+            f'{ac.name}\n{"─" * 18}\n'
             f'🏭  {ac.manufacturer}\n'
             f'📅  {ac.year} · {status}\n\n'
             f'👥  {ac.passengers} passengers\n'
             f'📏  {range_str}\n'
             f'💨  {speed_str}\n'
             f'{fuel_icon}  {ac.fuel_type.title()} propulsion\n\n'
-            f'💰  {money_str(ac.cost_m * 1_000_000)}\n'
-            f'🔧  {money_str(ac.monthly_cost_k * 1000)}/month ops\n\n'
+            f'💰  {money_str(list_price(ac, max(year, ac.year)))}\n'
+            f'🔧  {short_money(self.engine.monthly_cost(ac))}/month to run\n'
+            f'{self._best_text}\n'
             f'📖  {ac.notes}'
         )
         self._detail_lbl.config(text=details, fg=TEXT if avail else MUTED)
-        if avail and affordable:
-            self._buy_btn.config(state='normal', bg=GREEN)
-        else:
-            self._buy_btn.config(state='disabled', bg=MUTED)
 
-    def _buy_aircraft(self):
-        if not self._selected_ac:
-            return
+    def _update_buy_btns(self):
+        for n, btn in self._buy_btns.items():
+            ok = bool(self._selected_ac) and self.engine.can_buy(self._selected_ac, n)[0]
+            btn.config(state='normal' if ok else 'disabled')
+
+    def _changed(self):
+        """Something here changed: let the rest of the screen catch up."""
+        if self.refresh_cb:
+            self.refresh_cb()
+        self.refresh()
+
+    def _buy_aircraft(self, count: int = 1):
         ac = self._selected_ac
-        cost = int(ac.cost_m * 1_000_000)
-        cash_after = self.state.cash - cost
-
-        if cash_after < 0:
-            messagebox.showerror('Cannot Purchase',
-                f'Not enough cash.\nNeed {money_str(cost)}, have {money_str(int(self.state.cash))}.',
-                parent=self)
+        if not ac:
             return
-
         # Skip confirmation dialog on Easy and Normal difficulty
-        diff = getattr(self.state, 'difficulty', 'normal')
-        if diff in ('easy', 'normal'):
-            confirmed = True
-        else:
-            monthly = int(ac.monthly_cost_k * 1000)
-            confirmed = messagebox.askyesno('Confirm Purchase',
-                f'Purchase {ac.name}?\n\n'
-                f'  Cost:            {money_str(cost)}\n'
-                f'  Cash after:   {money_str(cash_after)}\n'
-                f'  Monthly ops: {money_str(monthly)}/mo\n'
-                f'  Seats:           {ac.passengers}  ·  Range: {ac.range_km:,} km',
-                parent=self)
+        if self.state.difficulty not in ('easy', 'normal'):
+            cost = list_price(ac, self.state.year) * count
+            if not messagebox.askyesno('Confirm Purchase',
+                    f'Purchase {count} × {ac.name}?\n\n'
+                    f'  Cost: {money_str(cost)}\n'
+                    f'  Cash after: {money_str(self.state.cash - cost)}\n'
+                    f'  To run: {money_str(self.engine.monthly_cost(ac) * count)} a month',
+                    parent=self):
+                return
+        ok, msg = self.engine.buy_aircraft(ac, count)
+        if not ok:
+            messagebox.showerror('Cannot Purchase', msg, parent=self)
+            return
+        self._changed()
+        # Leave the new aircraft selected, ready for "Assign to Route"
+        new = [str(o.serial) for o in self.state.fleet[-count:]]
+        self._fleet_tree.selection_set(new)
+        self._fleet_tree.see(new[-1])
+        # If premium cabins are unlocked, offer to fit them out right away
+        if len(self.engine.unlocked_cabin_classes()) > 1:
+            self._configure_cabin()
 
-        if confirmed:
-            ok, msg = self.engine.buy_aircraft(ac)
-            if ok:
-                # Find the just-purchased aircraft (last in fleet)
-                new_owned = self.state.fleet[-1] if self.state.fleet else None
-                if self.refresh_cb:
-                    self.refresh_cb()
-                self.refresh()
-                # If premium cabins are unlocked, offer cabin configuration right away
-                if new_owned and len(self.engine.unlocked_cabin_classes()) > 1:
-                    # Temporarily set selection so _configure_cabin works
-                    self._fleet_tree.selection_set(str(new_owned.serial))
-                    self._configure_cabin()
-            else:
-                messagebox.showerror('Cannot Purchase', msg, parent=self)
-
-    def _get_selected_serial(self):
+    def _get_selected_serials(self):
         sel = self._fleet_tree.selection()
         if not sel:
             messagebox.showwarning('Select Aircraft', 'Select an aircraft from your fleet.', parent=self)
-            return None
-        return int(sel[0])
+        return [int(i) for i in sel]
+
+    def _select_same(self):
+        types = {self.state.get_owned(n).ac_id for n in self._get_selected_serials()}
+        self._fleet_tree.selection_set(
+            [str(o.serial) for o in self.state.fleet if o.ac_id in types])
+
+    def _toggle_auto(self):
+        self.state.auto_overhaul = not self.state.auto_overhaul
+        self.refresh()
+
+    def _overhaul(self):
+        serials = self._get_selected_serials()
+        if not serials:
+            return
+        cost = sum(self.engine.overhaul_cost(self.state.get_owned(n)) for n in serials)
+        if cost > 0 and not messagebox.askyesno(
+                'Overhaul', f'Overhaul {len(serials)} aircraft for {money_str(cost)}?', parent=self):
+            return
+        ok, msg = self.engine.overhaul(serials)
+        if not ok:
+            messagebox.showwarning('Overhaul', msg, parent=self)
+        self._changed()
+
+    def _replace(self):
+        serials = self._get_selected_serials()
+        if not serials:
+            return
+        ac = self._selected_ac
+        if not ac or not on_sale(ac, self.state.year):
+            messagebox.showinfo('Pick a Type', 'Click the new aircraft type in the market first.', parent=self)
+            return
+        cost = self.engine.replacement_cost(serials, ac)
+        if not messagebox.askyesno('Replace Aircraft',
+                f'Trade in {len(serials)} aircraft for {len(serials)} × {ac.name}?\n\n'
+                f'Net cost: {money_str(cost)}\nEach new aircraft takes over the old one\'s route.',
+                parent=self):
+            return
+        ok, msg = self.engine.replace_aircraft(serials, ac)
+        if not ok:
+            messagebox.showerror('Cannot Replace', msg, parent=self)
+        self._changed()
 
     def _assign_route(self):
-        serial = self._get_selected_serial()
-        if serial is None:
+        serials = self._get_selected_serials()
+        if not serials:
             return
         if not self.state.routes:
-            messagebox.showinfo('No Routes', 'Open some routes first in the Routes panel.', parent=self)
+            messagebox.showinfo('No Routes', 'Open a route first: click a city on the map, or use the Routes tab.', parent=self)
             return
+        planes = [self.state.get_owned(n) for n in serials]
+        reach = [get_aircraft(o.ac_id) for o in planes]
 
-        # Route picker dialog — withdraw first so the WM doesn't map an
-        # empty frame; build widgets while hidden, then deiconify.
-        result = [None]
+        # What each route would gain from one more of the first selected type
+        def gain(r):
+            now = self.engine.route_planes(r)
+            level = r.price_level
+            extra = [(reach[0], planes[0].cabin_config, planes[0].is_budget)] * len(planes)
+            before = self.engine.forecast(r.stops, now, level)['profit'] if now else 0.0
+            return self.engine.forecast(r.stops, now + extra, level)['profit'] - before
+
+        options = []
+        for r in self.state.routes:
+            if all(in_range(ac, max(r.leg_distances)) for ac in reach):
+                options.append((gain(r), r))
+        if not options:
+            messagebox.showinfo('Out of Range', 'None of your routes is within range of every aircraft you picked.', parent=self)
+            return
+        options.sort(key=lambda x: -x[0])
+
         dlg = tk.Toplevel(self)
         dlg.withdraw()
         dlg.title('Assign Route')
         dlg.configure(bg=BG2)
         dlg.transient(self.winfo_toplevel())
-
-        tk.Label(dlg, text='Select a route:', fg=TEXT, bg=BG2, font=F_SMALL).pack(
-            padx=12, pady=(10, 4), anchor='w')
-
-        lb = tk.Listbox(dlg, bg=BG3, fg=TEXT, selectbackground=ACCENT,
-                        font=F_SMALL, width=40,
-                        height=min(max(len(self.state.routes), 1), 12),
-                        activestyle='none', exportselection=0)
-        for r in self.state.routes:
-            lb.insert('end', f'{r.id}  —  {r.distance_km:.0f} km')
+        tk.Label(dlg, text=f'Send {len(serials)} aircraft to which route? Best first.',
+                 fg=TEXT, bg=BG2, font=F_SMALL).pack(padx=12, pady=(10, 4), anchor='w')
+        lb = tk.Listbox(dlg, bg=BG3, fg=TEXT, selectbackground=ACCENT, font=F_SMALL, width=56,
+                        height=min(len(options), 14), activestyle='none', exportselection=0,
+                        highlightthickness=0, relief='flat')
+        for g, r in options:
+            sign = '+' if g >= 0 else ''
+            lb.insert('end', f'{r.id}   {r.distance_km:,.0f} km   {len(r.aircraft_ids)} flying   '
+                             f'{sign}{short_money(g)}/month')
         lb.pack(padx=12, pady=4, fill='x')
         lb.selection_set(0)
 
-        def on_assign():
+        def on_assign(_=None):
             sel = lb.curselection()
-            if sel:
-                result[0] = self.state.routes[sel[0]].id
             dlg.destroy()
+            if sel:
+                rid = options[sel[0]][1].id
+                for n in serials:
+                    ok, msg = self.engine.assign_aircraft(n, rid)
+                    if not ok:
+                        messagebox.showerror('Cannot Assign', msg, parent=self)
+                        break
+                self._changed()
 
+        lb.bind('<Double-Button-1>', on_assign)
+        lb.bind('<Return>', on_assign)
         btn_row = tk.Frame(dlg, bg=BG2)
         btn_row.pack(pady=8)
         icon_btn(btn_row, 'Assign', on_assign, color=ACCENT, font=F_SMALL).pack(side='left', padx=4)
         icon_btn(btn_row, 'Cancel', dlg.destroy, color='#3a3a3a', font=F_SMALL).pack(side='left', padx=4)
-
-        # Compute natural size while hidden, then show centred over parent
-        dlg.update_idletasks()
-        pw = self.winfo_toplevel()
-        x = pw.winfo_rootx() + (pw.winfo_width() - dlg.winfo_reqwidth()) // 2
-        y = pw.winfo_rooty() + (pw.winfo_height() - dlg.winfo_reqheight()) // 2
-        dlg.geometry(f'{dlg.winfo_reqwidth()}x{dlg.winfo_reqheight()}+{x}+{y}')
-        dlg.resizable(False, False)
-        dlg.deiconify()
-        dlg.grab_set()
-
-        dlg.wait_window()
-
-        rid = result[0]
-        if rid:
-            ok, msg = self.engine.assign_aircraft(serial, rid)
-            if ok:
-                self.refresh()
-                if self.refresh_cb:
-                    self.refresh_cb()
-            else:
-                messagebox.showerror('Cannot Assign', msg, parent=self)
+        dlg.bind('<<Cancel>>', lambda e: dlg.destroy())
+        show_dialog(dlg, self)
+        lb.focus_set()
 
     def _remove_route(self):
-        serial = self._get_selected_serial()
-        if serial is None:
-            return
-        ok, msg = self.engine.unassign_aircraft(serial)
-        if ok:
-            self.refresh()
-        else:
-            messagebox.showwarning('Cannot Remove', msg, parent=self)
+        for n in self._get_selected_serials():
+            self.engine.unassign_aircraft(n)
+        self._changed()
 
     def _toggle_budget(self):
-        serial = self._get_selected_serial()
-        if serial is None:
-            return
-        ok, msg = self.engine.toggle_budget(serial)
-        if ok:
-            self.refresh()
-            if self.refresh_cb:
-                self.refresh_cb()
-        else:
-            messagebox.showwarning('Budget Mode', msg, parent=self)
+        for n in self._get_selected_serials():
+            ok, msg = self.engine.toggle_budget(n)
+            if not ok:
+                messagebox.showwarning('Budget Mode', msg, parent=self)
+                break
+        self._changed()
 
     def _sell_aircraft(self):
-        serial = self._get_selected_serial()
-        if serial is None:
+        serials = self._get_selected_serials()
+        if not serials:
             return
-        owned = self.state.get_owned(serial)
-        if not owned:
+        total = sum(resale_value(self.state.get_owned(n), self.state.year) for n in serials)
+        if not messagebox.askyesno('Confirm Sale',
+                f'Sell {len(serials)} aircraft for {money_str(total)}?', parent=self):
             return
-        if not messagebox.askyesno('Confirm Sale', f'Sell {owned.name}?', parent=self):
-            return
-        ok, msg = self.engine.sell_aircraft(serial)
-        if ok:
-            messagebox.showinfo('Sold', msg, parent=self)
-            if self.refresh_cb:
-                self.refresh_cb()
-            self.refresh()
-        else:
-            messagebox.showerror('Cannot Sell', msg, parent=self)
+        for n in serials:
+            self.engine.sell_aircraft(n)
+        self._changed()
 
     def _configure_cabin(self):
-        serial = self._get_selected_serial()
-        if serial is None:
+        serials = self._get_selected_serials()
+        if not serials:
             return
-        owned = self.state.get_owned(serial)
-        if not owned:
+        if len({self.state.get_owned(n).ac_id for n in serials}) > 1:
+            messagebox.showinfo('One Type at a Time', 'Pick aircraft of a single type to fit them out together.', parent=self)
             return
+        owned = self.state.get_owned(serials[0])
         ac = get_aircraft(owned.ac_id)
-        if not ac:
-            return
 
         unlocked = self.engine.unlocked_cabin_classes()
         capacity = ac.passengers
@@ -452,7 +467,7 @@ class FleetPanel(tk.Frame):
         dlg.transient(self.winfo_toplevel())
         dlg.resizable(False, False)
 
-        tk.Label(dlg, text=f'Configure cabin for {owned.name}',
+        tk.Label(dlg, text=f'Configure cabin for {len(serials)} × {owned.name}',
                  fg=GOLD, bg=BG2, font=F_SUBHEAD).pack(padx=16, pady=(12, 2))
         tk.Label(dlg,
                  text=f'Aircraft has {capacity} seat-units of space.\n'
@@ -497,6 +512,7 @@ class FleetPanel(tk.Frame):
             spin = tk.Spinbox(grid, from_=0, to=max_for_class, textvariable=var,
                               width=6, bg=BG3, fg=color if is_applicable else MUTED,
                               buttonbackground=BG3, insertbackground=TEXT,
+                              disabledbackground=BG2, disabledforeground=MUTED,
                               font=F_SMALL, state='normal' if is_applicable else 'disabled',
                               relief='flat')
             spin.grid(row=row_i, column=1, padx=8, pady=3)
@@ -554,14 +570,13 @@ class FleetPanel(tk.Frame):
                 config['economy'] = config.get('economy', 0) + int(leftover_units)
             if config.get('economy', 0) < 0:
                 config['economy'] = 0
-            ok, msg = self.engine.configure_cabin(serial, config)
-            if ok:
-                dlg.destroy()
-                self.refresh()
-                if self.refresh_cb:
-                    self.refresh_cb()
-            else:
-                messagebox.showerror('Invalid Configuration', msg, parent=dlg)
+            for n in serials:
+                ok, msg = self.engine.configure_cabin(n, config)
+                if not ok:
+                    messagebox.showerror('Invalid Configuration', msg, parent=dlg)
+                    return
+            dlg.destroy()
+            self._changed()
 
         btn_row = tk.Frame(dlg, bg=BG2)
         btn_row.pack(pady=10)
@@ -570,14 +585,8 @@ class FleetPanel(tk.Frame):
         icon_btn(btn_row, 'Cancel', dlg.destroy,
                  color='#3a3a3a', font=F_SMALL).pack(side='left', padx=4)
 
-        dlg.update_idletasks()
-        pw = self.winfo_toplevel()
-        x = pw.winfo_rootx() + (pw.winfo_width() - dlg.winfo_reqwidth()) // 2
-        y = pw.winfo_rooty() + (pw.winfo_height() - dlg.winfo_reqheight()) // 2
-        dlg.geometry(f'{dlg.winfo_reqwidth()}x{dlg.winfo_reqheight()}+{x}+{y}')
-        dlg.deiconify()
-        dlg.grab_set()
-        dlg.wait_window()
+        dlg.bind('<<Cancel>>', lambda e: dlg.destroy())
+        show_dialog(dlg, self)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -590,7 +599,7 @@ class RoutesPanel(tk.Frame):
         self.engine = engine
         self.on_map_refresh = on_map_refresh
         self.refresh_cb = refresh_cb
-        self._origin = None
+        self._sort = None
         self._build()
 
     def _build(self):
@@ -614,7 +623,7 @@ class RoutesPanel(tk.Frame):
         icon_btn(btn_row, '✈  Open Route', self._open_route,
                  color=GREEN, font=F_SMALL, padx=10, pady=3).pack(side='left')
 
-        tk.Label(top, text='💡 Tip: Click cities on the map to auto-fill stops',
+        tk.Label(top, text='💡 Quicker: click any city on the map to see its best routes and open one from there',
                  fg=MUTED, bg=BG3, font=F_SMALL).pack(anchor='w', padx=10, pady=(0, 6))
 
         # Route list
@@ -624,16 +633,17 @@ class RoutesPanel(tk.Frame):
         frame = tk.Frame(self, bg=BG2)
         frame.pack(fill='both', expand=True, padx=8, pady=4)
 
-        cols = ('stops', 'dist', 'legs', 'aircraft', 'weekly_pax', 'ticket', 'rev_trip', 'status')
+        cols = ('stops', 'dist', 'aircraft', 'weekly_pax', 'load', 'ticket', 'profit', 'rivals', 'status')
         self._tree = ttk.Treeview(frame, columns=cols, show='headings',
                                    selectmode='browse', style='Treeview')
-        hdrs = [('stops', 'Route', 200), ('dist', 'Distance', 90), ('legs', 'Legs', 45),
-                ('aircraft', 'Aircraft', 60), ('weekly_pax', 'Wk Pax', 70),
-                ('ticket', 'Ticket', 70), ('rev_trip', 'Rev/Trip', 90), ('status', 'Status', 80)]
+        hdrs = [('stops', 'Route', 170), ('dist', 'Distance', 80), ('aircraft', 'Aircraft', 60),
+                ('weekly_pax', 'Wk Pax', 70), ('load', 'Seats Full', 75), ('ticket', 'Ticket', 100),
+                ('profit', 'Profit/Mo', 85), ('rivals', 'Rivals', 60), ('status', 'Advice', 190)]
         for col, hdr, w in hdrs:
-            self._tree.heading(col, text=hdr)
+            self._tree.heading(col, text=hdr, command=lambda c=col: self._sort_by(c))
             self._tree.column(col, width=w, anchor='center')
         self._tree.column('stops', anchor='w')
+        self._tree.column('status', anchor='w')
 
         sb = ttk.Scrollbar(frame, orient='vertical', command=self._tree.yview)
         self._tree.configure(yscrollcommand=sb.set)
@@ -644,6 +654,10 @@ class RoutesPanel(tk.Frame):
         route_btn_row.pack(fill='x', padx=8, pady=4)
         icon_btn(route_btn_row, '💰  Set Ticket Price', self._set_price,
                  color=ACCENT, font=F_SMALL).pack(side='left', padx=2)
+        icon_btn(route_btn_row, '✈  Send Parked Aircraft', self._send_parked,
+                 color=GREEN, font=F_SMALL).pack(side='left', padx=2)
+        icon_btn(route_btn_row, '🤖  Auto-price On/Off', self._toggle_auto_price,
+                 color='#1a4a2a', font=F_SMALL).pack(side='left', padx=2)
         icon_btn(route_btn_row, '🗑  Close Route', self._close_route,
                  color='#5a1a1a', font=F_SMALL).pack(side='left', padx=2)
 
@@ -654,11 +668,11 @@ class RoutesPanel(tk.Frame):
         ac_frame = tk.Frame(self, bg=BG2)
         ac_frame.pack(fill='x', padx=8, pady=(0, 8))
 
-        ac_cols = ('name', 'condition', 'hours', 'revenue', 'status')
+        ac_cols = ('name', 'condition', 'hours', 'pax', 'revenue', 'status')
         self._ac_tree = ttk.Treeview(ac_frame, columns=ac_cols, show='headings',
                                       selectmode='none', style='Treeview', height=5)
         ac_hdrs = [('name', 'Aircraft', 160), ('condition', 'Cond.', 60),
-                   ('hours', 'Hours', 70), ('revenue', 'Rev/Trip', 90),
+                   ('hours', 'Hours', 70), ('pax', 'On Board', 80), ('revenue', 'Rev/Trip', 90),
                    ('status', 'Status', 100)]
         for col, hdr, w in ac_hdrs:
             self._ac_tree.heading(col, text=hdr)
@@ -677,95 +691,93 @@ class RoutesPanel(tk.Frame):
     def _render_stops(self):
         for w in self._stops_frame.winfo_children():
             w.destroy()
-        city_codes = sorted([c.code for c in CITIES])
+        names = [f'{c.code}  {c.name}' for c in sorted(CITIES, key=lambda c: c.code)]
         for i, sv in enumerate(self._stop_vars):
-            row = tk.Frame(self._stops_frame, bg=BG3)
-            row.pack(anchor='w', pady=1)
             if i > 0:
-                tk.Label(row, text='→', fg=ACCENT2, bg=BG3, font=F_SUBHEAD).pack(
-                    side='left', padx=(0, 4))
-            else:
-                tk.Label(row, text='   ', bg=BG3).pack(side='left')  # indent align
-            ttk.Combobox(row, textvariable=sv, width=10, values=city_codes,
+                tk.Label(self._stops_frame, text='→', fg=ACCENT2, bg=BG3, font=F_SUBHEAD).pack(
+                    side='left', padx=4)
+            ttk.Combobox(self._stops_frame, textvariable=sv, width=16, values=names,
                          state='readonly', font=F_SMALL).pack(side='left', padx=2)
             if len(self._stop_vars) > 2:
-                def _make_remove(idx=i):
-                    def _remove():
-                        self._stop_vars.pop(idx)
-                        self._render_stops()
-                    return _remove
-                icon_btn(row, '✕', _make_remove(), color='#5a1a1a',
-                         font=F_SMALL, padx=5, pady=1).pack(side='left', padx=3)
+                icon_btn(self._stops_frame, '✕', lambda idx=i: self._remove_stop(idx),
+                         color='#5a1a1a', font=F_SMALL, padx=5, pady=1).pack(side='left')
+
+    def _remove_stop(self, idx):
+        self._stop_vars.pop(idx)
+        self._render_stops()
 
     def _add_stop(self):
-        if len(self._stop_vars) < 8:
+        if len(self._stop_vars) < 5:
             self._stop_vars.append(tk.StringVar())
             self._render_stops()
 
-    def set_city(self, city_code: str):
-        """Called from map click — fills next empty stop slot, or appends a new one."""
-        for sv in self._stop_vars:
-            if not sv.get():
-                sv.set(city_code)
-                return
-        if len(self._stop_vars) < 8:
-            self._stop_vars.append(tk.StringVar(value=city_code))
-            self._render_stops()
+    def _advice(self, route, stats) -> tuple:
+        """(what to do about this route, colour tag)"""
+        if not route.aircraft_ids:
+            return 'Needs an aircraft', 'idle'
+        if stats is None:
+            return 'Too early to say', 'ok'
+        if stats['load'] > 0.93:
+            return 'Full: raise fares or add aircraft', 'good'
+        if stats['profit'] < 0:
+            if stats['load'] < 0.6:
+                return 'Losing money: too many seats', 'bad'
+            return 'Losing money: fares too low?', 'bad'
+        if stats['load'] < 0.5:
+            return 'Half empty: cut fares or aircraft', 'warn'
+        return 'Doing well', 'good'
+
+    def _sort_by(self, col):
+        self._sort = (col, not self._sort[1]) if self._sort and self._sort[0] == col else (col, True)
+        self.refresh()
 
     def refresh(self):
-        sel = self._tree.selection()  # preserve selection across refresh
-        for item in self._tree.get_children():
-            self._tree.delete(item)
-        for route in self.state.routes:
-            n_ac = len(route.aircraft_ids)
-            status = '🟢 Active' if n_ac > 0 else '🔴 No AC'
-            tag = 'active' if n_ac > 0 else 'idle'
-            rev_str = money_str(route.last_revenue) if route.last_revenue > 0 else '—'
-            stops_str = '→'.join(route.stops)
-            self._tree.insert('', 'end', iid=route.id,
-                values=(stops_str,
-                        f'{route.distance_km:,.0f}km', route.num_legs, n_ac,
-                        f'{route.weekly_pax:,}', f'${route.ticket_price:.0f}',
-                        rev_str, status),
-                tags=(tag,))
-        self._tree.tag_configure('active', foreground=GREEN)
-        self._tree.tag_configure('idle', foreground=TEXT2)
-        for iid in sel:
-            if self._tree.exists(iid):
-                self._tree.selection_set(iid)
+        s = self.state
+        rows, keys = [], {}
+        for route in s.routes:
+            stats = route.stats() if route.aircraft_ids else None
+            foes = {r.id for a, b in zip(route.stops, route.stops[1:])
+                    for r in rv.on_pair(s.rivals, rv.pair_key(a, b))}
+            advice, tag = self._advice(route, stats)
+            auto = ' 🤖' if route.auto_price else ''
+            rows.append((route.id, (
+                '→'.join(route.stops), f'{route.distance_km:,.0f}km', len(route.aircraft_ids),
+                f'{route.weekly_pax:,}', f'{stats["load"]*100:.0f}%' if stats else '—',
+                f'${route.ticket_price:,.0f} ({route.price_level*100:.0f}%){auto}',
+                short_money(stats['profit']) if stats else '—', len(foes) or '—', advice), tag))
+            keys[route.id] = {
+                'stops': route.id, 'dist': route.distance_km, 'aircraft': len(route.aircraft_ids),
+                'weekly_pax': route.weekly_pax, 'load': stats['load'] if stats else -1,
+                'ticket': route.price_level, 'profit': stats['profit'] if stats else -1e30,
+                'rivals': len(foes), 'status': advice}
+        if self._sort:
+            rows.sort(key=lambda r: keys[r[0]][self._sort[0]], reverse=self._sort[1])
+        sync_tree(self._tree, rows)
+        for tag, color in (('good', GREEN), ('ok', TEXT), ('warn', ORANGE), ('bad', RED), ('idle', GOLD)):
+            self._tree.tag_configure(tag, foreground=color)
         self._refresh_ac_list()
 
     def _on_route_select(self, event):
         self._refresh_ac_list()
 
     def _refresh_ac_list(self):
-        for item in self._ac_tree.get_children():
-            self._ac_tree.delete(item)
         sel = self._tree.selection()
-        if not sel:
-            return
-        route = self.state.get_route(sel[0])
-        if not route:
-            return
-        for serial in route.aircraft_ids:
-            owned = self.state.get_owned(serial)
-            if not owned:
-                continue
-            cond = f'{owned.condition * 100:.0f}%'
-            hours = f'{owned.hours_flown:,}h'
-            active_flight = next(
-                (f for f in self.state.active_flights if f.serial == serial), None)
-            in_flight = active_flight is not None
-            status = '✈ In Flight' if in_flight else '🅿 At Gate'
-            tag = 'inflight' if in_flight else 'gate'
-            rev_str = money_str(active_flight.revenue) if active_flight else '—'
-            self._ac_tree.insert('', 'end',
-                values=(owned.name, cond, hours, rev_str, status), tags=(tag,))
+        route = self.state.get_route(sel[0]) if sel else None
+        rows = []
+        flights = {f.serial: f for f in self.state.active_flights} if route else {}
+        for serial in (route.aircraft_ids if route else []):
+            owned, f = self.state.get_owned(serial), flights.get(serial)
+            flying = f is not None and self.state.game_day >= f.depart_day
+            rows.append((serial, (
+                owned.name, f'{owned.condition * 100:.0f}%', f'{owned.hours_flown:,}h',
+                f'{f.pax}/{f.seats}' if f else '—', money_str(f.revenue) if f else '—',
+                '✈ In flight' if flying else '🅿 Boarding'), 'inflight' if flying else 'gate'))
+        sync_tree(self._ac_tree, rows)
         self._ac_tree.tag_configure('inflight', foreground=ACCENT2)
         self._ac_tree.tag_configure('gate', foreground=TEXT2)
 
     def _open_route(self):
-        stops = [sv.get().strip().upper() for sv in self._stop_vars]
+        stops = [sv.get()[:3] for sv in self._stop_vars]
         stops = [s for s in stops if s]
         if len(stops) < 2:
             messagebox.showwarning('Missing Fields',
@@ -783,95 +795,240 @@ class RoutesPanel(tk.Frame):
         else:
             messagebox.showerror('Cannot Open Route', msg, parent=self)
 
-    def _close_route(self):
-        sel = self._tree.selection()
-        if not sel:
-            messagebox.showwarning('Select Route', 'Select a route to close.', parent=self)
-            return
-        rid = sel[0]
-        if not messagebox.askyesno('Confirm', f'Close route {rid}?', parent=self):
-            return
-        ok, msg = self.engine.close_route(rid)
-        if ok:
-            if self.on_map_refresh:
-                self.on_map_refresh()
-            if self.refresh_cb:
-                self.refresh_cb()
-            self.refresh()
-
-    def _set_price(self):
+    def _selected_route(self):
         sel = self._tree.selection()
         if not sel:
             messagebox.showwarning('Select Route', 'Select a route first.', parent=self)
-            return
-        rid = sel[0]
-        route = self.state.get_route(rid)
+            return None
+        return self.state.get_route(sel[0])
+
+    def _changed(self):
+        if self.on_map_refresh:
+            self.on_map_refresh()
+        if self.refresh_cb:
+            self.refresh_cb()
+        self.refresh()
+
+    def _close_route(self):
+        route = self._selected_route()
+        if route and messagebox.askyesno('Confirm', f'Close route {route.id}?', parent=self):
+            self.engine.close_route(route.id)
+            self._changed()
+
+    def _send_parked(self):
+        """Put the best-suited parked aircraft on the selected route."""
+        route = self._selected_route()
         if not route:
             return
+        reach = max(route.leg_distances)
+        parked = [o for o in self.state.fleet
+                  if not o.assigned_route and in_range(get_aircraft(o.ac_id), reach)]
+        if not parked:
+            messagebox.showinfo('Nothing Parked',
+                f'No parked aircraft can fly {reach:,.0f} km. Buy one in the Fleet tab.', parent=self)
+            return
+        now = self.engine.route_planes(route)
+        best = max(parked, key=lambda o: self.engine.forecast(
+            route.stops, now + [(get_aircraft(o.ac_id), o.cabin_config, o.is_budget)],
+            route.price_level)['profit'])
+        self.engine.assign_aircraft(best.serial, route.id)
+        self._changed()
 
-        # Price entry dialog — withdraw/deiconify to avoid zero-height window on Wayland
-        result = [None]
+    def _toggle_auto_price(self):
+        if 'yield_management' not in self.state.completed_research:
+            messagebox.showinfo('Auto-price', "Research 'Yield Management' first (from 1985).", parent=self)
+            return
+        route = self._selected_route()
+        if route:
+            route.auto_price = not route.auto_price
+            self._changed()
+
+    def _set_price(self):
+        route = self._selected_route()
+        if not route:
+            return
+        s, eng = self.state, self.engine
+        planes = eng.route_planes(route)
+        going_rate = economy.market_fare(route.distance_km, s.year)
+
         dlg = tk.Toplevel(self)
         dlg.withdraw()
         dlg.title('Ticket Price')
         dlg.configure(bg=BG2)
         dlg.transient(self.winfo_toplevel())
+        tk.Label(dlg, text='→'.join(route.stops), fg=GOLD, bg=BG2, font=F_SUBHEAD).pack(pady=(12, 0))
+        tk.Label(dlg, text=f'{route.distance_km:,.0f} km  ·  the going rate is ${going_rate:,.0f}  ·  '
+                           f'{len(planes)} aircraft',
+                 fg=TEXT2, bg=BG2, font=F_SMALL).pack(padx=16)
 
-        stops_str = '→'.join(route.stops)
-        tk.Label(dlg,
-            text=f'Set ticket price for {stops_str}\n'
-                 f'Current: ${route.ticket_price:.0f}  ·  Total distance: {route.distance_km:.0f} km'
-                 f'  ({route.num_legs} leg{"s" if route.num_legs > 1 else ""})\n'
-                 f'Price is scaled per leg by distance. Lower prices attract more passengers.',
-            fg=TEXT, bg=BG2, font=F_SMALL, justify='left').pack(padx=12, pady=(10, 6))
+        level = tk.DoubleVar(value=round(route.price_level * 100))
+        price_lbl = tk.Label(dlg, fg=WHITE, bg=BG2, font=F_BIG_NUM)
+        price_lbl.pack(pady=(10, 0))
+        scale = tk.Scale(dlg, variable=level, from_=40, to=300, resolution=5, orient='horizontal',
+                         length=380, showvalue=False, bg=BG2, fg=TEXT, troughcolor=BG3,
+                         highlightthickness=0, activebackground=ACCENT, sliderrelief='flat')
+        scale.pack(padx=20)
+        out_lbl = tk.Label(dlg, fg=TEXT, bg=BG2, font=F_BODY, justify='center')
+        out_lbl.pack(pady=8)
+        rival_bits = []
+        for a, b in zip(route.stops, route.stops[1:]):
+            key = rv.pair_key(a, b)
+            for r in rv.on_pair(s.rivals, key):
+                war = ' in a fare war' if r.war_until.get(key, -1) > s.game_day else ''
+                rival_bits.append(f'{r.name} on {key}: {rv.price_on(r, key, s.game_day)*100:.0f}%{war}')
+        tk.Label(dlg, text='\n'.join(rival_bits) or 'No rivals on this route',
+                 fg=ORANGE if rival_bits else TEXT2, bg=BG2, font=F_SMALL).pack(padx=16)
 
-        entry_var = tk.StringVar(value=str(int(route.ticket_price)))
-        entry = tk.Entry(dlg, textvariable=entry_var, bg=BG3, fg=TEXT,
-                         insertbackground=TEXT, font=F_SMALL, width=10)
-        entry.pack(padx=12, pady=4)
-        entry.select_range(0, 'end')
+        def update(*_):
+            lv = level.get() / 100
+            price_lbl.config(text=f'${going_rate * lv:,.0f}  ({lv*100:.0f}% of going rate)')
+            share = sum(eng.market_share(a, b, lv) for a, b in zip(route.stops, route.stops[1:]))
+            share /= route.num_legs
+            if planes:
+                f = eng.forecast(route.stops, planes, lv)
+                out_lbl.config(fg=GREEN if f['profit'] >= 0 else RED,
+                    text=f'Seats full: {f["load"]*100:.0f}%     Your share: {share*100:.0f}%\n'
+                         f'Profit: about {short_money(f["profit"])} a month')
+            else:
+                out_lbl.config(text=f'Your share of travellers: {share*100:.0f}%\n'
+                                    'Assign an aircraft to see the profit', fg=TEXT2)
+        level.trace_add('write', update)
+        update()
 
-        def on_set():
-            try:
-                val = float(entry_var.get())
-                if 10 <= val <= 10000:
-                    result[0] = val
-                    dlg.destroy()
-                else:
-                    messagebox.showwarning('Invalid', 'Price must be between $10 and $10,000.', parent=dlg)
-            except ValueError:
-                messagebox.showwarning('Invalid', 'Enter a numeric price.', parent=dlg)
+        def on_set(_=None):
+            route.auto_price = False
+            eng.set_price(route.id, going_rate * level.get() / 100)
+            dlg.destroy()
+            self._changed()
 
-        entry.bind('<Return>', lambda e: on_set())
         btn_row = tk.Frame(dlg, bg=BG2)
-        btn_row.pack(pady=8)
-        icon_btn(btn_row, 'Set Price', on_set, color=ACCENT, font=F_SMALL).pack(side='left', padx=4)
+        btn_row.pack(pady=12)
+        icon_btn(btn_row, 'Set Price', on_set, color=GREEN, font=F_SMALL).pack(side='left', padx=4)
+        if planes:
+            icon_btn(btn_row, 'Find Best Fare',
+                     lambda: level.set(eng.best_price_level(route.stops, planes) * 100),
+                     color=ACCENT, font=F_SMALL).pack(side='left', padx=4)
         icon_btn(btn_row, 'Cancel', dlg.destroy, color='#3a3a3a', font=F_SMALL).pack(side='left', padx=4)
+        dlg.bind('<Return>', on_set)
+        dlg.bind('<<Cancel>>', lambda e: dlg.destroy())
+        show_dialog(dlg, self)
+        scale.focus_set()
 
-        dlg.update_idletasks()
-        pw = self.winfo_toplevel()
-        x = pw.winfo_rootx() + (pw.winfo_width() - dlg.winfo_reqwidth()) // 2
-        y = pw.winfo_rooty() + (pw.winfo_height() - dlg.winfo_reqheight()) // 2
-        dlg.geometry(f'{dlg.winfo_reqwidth()}x{dlg.winfo_reqheight()}+{x}+{y}')
-        dlg.resizable(False, False)
-        dlg.deiconify()
-        dlg.grab_set()
-        entry.focus_set()
 
-        dlg.wait_window()
+# ─────────────────────────────────────────────────────────────────────────────
+# RIVALS PANEL
+# ─────────────────────────────────────────────────────────────────────────────
+class RivalsPanel(tk.Frame):
+    """League table, with a cheque book."""
 
-        if result[0] is not None:
-            route.ticket_price = result[0]
-            self.refresh()
+    def __init__(self, parent, state, engine: GameEngine, refresh_cb=None, **kw):
+        super().__init__(parent, bg=BG2, **kw)
+        self.state = state
+        self.engine = engine
+        self.refresh_cb = refresh_cb
+        tk.Label(self, text='THE LEAGUE TABLE', fg=GOLD, bg=BG2, font=F_SUBHEAD).pack(
+            anchor='w', padx=12, pady=(10, 4))
+        frame = tk.Frame(self, bg=BG2)
+        frame.pack(fill='both', expand=True, padx=8)
+        cols = ('rank', 'name', 'hub', 'fleet', 'pax', 'profit', 'fares', 'shared', 'price')
+        self._tree = ttk.Treeview(frame, columns=cols, show='headings', selectmode='browse')
+        for col, hdr, w in [('rank', '#', 40), ('name', 'Airline', 200), ('hub', 'Hub', 130),
+                            ('fleet', 'Aircraft', 70), ('pax', 'Wk Pax', 90),
+                            ('profit', 'Profit/Mo', 90), ('fares', 'Fares', 90),
+                            ('shared', 'On Your Routes', 110), ('price', 'Price to Buy', 110)]:
+            self._tree.heading(col, text=hdr)
+            self._tree.column(col, width=w, anchor='center')
+        self._tree.column('name', anchor='w')
+        self._tree.pack(side='left', fill='both', expand=True)
+        self._tree.bind('<<TreeviewSelect>>', lambda e: self._show_detail())
+
+        bottom = tk.Frame(self, bg=BG3)
+        bottom.pack(fill='x', padx=8, pady=8)
+        self._detail = tk.Label(bottom, text='', fg=TEXT, bg=BG3, font=F_BODY,
+                                justify='left', anchor='w', wraplength=800)
+        self._detail.pack(side='left', fill='x', expand=True, padx=12, pady=10)
+        self._buy_btn = icon_btn(bottom, '🤝  Buy This Airline', self._buy, color=GREEN)
+        self._buy_btn.pack(side='right', padx=12, pady=10)
+        self.refresh()
+
+    def refresh(self):
+        s = self.state
+        mine = {rv.pair_key(a, b) for r in s.routes if r.aircraft_ids
+                for a, b in zip(r.stops, r.stops[1:])}
+        hist = s.finance_history[-1].profit if s.finance_history else 0.0
+        table = [(s.weekly_pax, 'you', s.airline_name, s.hub_code, len(s.fleet), hist, None, None, 'you')]
+        for r in s.rivals:
+            if r.status == 'active':
+                table.append((r.weekly_pax, r.id, r.name, r.hub, r.planes, r.last_profit,
+                              r.price_level, len(mine & set(r.pairs)), 'rival'))
+        table.sort(key=lambda t: -t[0])
+        rows = []
+        for i, (pax, rid, name, hub, fleet, profit, fares, shared, tag) in enumerate(table, 1):
+            style = '—' if fares is None else ('cheap' if fares < 0.8 else 'dear' if fares > 1.05 else 'average')
+            price = '—'
+            if tag == 'rival':
+                r = next(x for x in s.rivals if x.id == rid)
+                price = short_money(rv.buyout_price(r, s.year))
+                if any(d > s.game_day for d in r.war_until.values()):
+                    style = 'fare war!'
+            rows.append((rid, (i, name, f'{CITY_DICT[hub].name} ({hub})', fleet, pax_str(pax),
+                               short_money(profit), style, shared if shared is not None else '—', price), tag))
+        for r in s.rivals:
+            if r.status in ('bust', 'acquired'):
+                rows.append((r.id, ('', r.name, f'{CITY_DICT[r.hub].name} ({r.hub})', '', '', '', '', '',
+                                    'yours' if r.status == 'acquired' else 'bankrupt'), 'gone'))
+        sync_tree(self._tree, rows)
+        self._tree.tag_configure('you', foreground=GOLD)
+        self._tree.tag_configure('rival', foreground=TEXT)
+        self._tree.tag_configure('gone', foreground=MUTED)
+        self._show_detail()
+
+    def _selected(self):
+        sel = self._tree.selection()
+        return next((r for r in self.state.rivals if sel and r.id == sel[0] and r.status == 'active'), None)
+
+    def _show_detail(self):
+        r = self._selected()
+        if not r:
+            waiting = min((x.founded for x in self.state.rivals if x.status == 'waiting'), default=None)
+            hint = f' The next newcomer is expected around {waiting}.' if waiting else ''
+            self._detail.config(text='Pick a rival to size it up. Buying one brings you its aircraft '
+                                     'and every route it flies.' + hint, fg=TEXT2)
+            self._buy_btn.config(state='disabled')
+            return
+        top = sorted(r.pairs, key=lambda k: -r.pairs[k])[:6]
+        price = rv.buyout_price(r, self.state.year)
+        self._detail.config(fg=TEXT, text=(
+            f'{r.name}, flying since {r.founded}. {r.planes} aircraft on {len(r.pairs)} routes, '
+            f'{short_money(r.cash)} in the bank.\nBiggest routes: {", ".join(top)}.\n'
+            f'Price to buy it outright: {money_str(price)}'))
+        self._buy_btn.config(state='normal' if price <= self.state.cash else 'disabled')
+
+    def _buy(self):
+        r = self._selected()
+        if not r:
+            return
+        price = rv.buyout_price(r, self.state.year)
+        if not messagebox.askyesno('Buy Airline',
+                f'Buy {r.name} for {money_str(price)}?\n\nYou get {r.planes} used aircraft and '
+                f'{len(r.pairs)} routes.', parent=self):
+            return
+        ok, msg = self.engine.acquire_rival(r.id)
+        (messagebox.showinfo if ok else messagebox.showerror)('Buy Airline', msg, parent=self)
+        if self.refresh_cb:
+            self.refresh_cb()
+        self.refresh()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # FINANCE PANEL
 # ─────────────────────────────────────────────────────────────────────────────
 class FinancePanel(tk.Frame):
-    def __init__(self, parent, state, **kw):
+    def __init__(self, parent, state, engine: GameEngine, refresh_cb=None, **kw):
         super().__init__(parent, bg=BG2, **kw)
         self.state = state
+        self.engine = engine
+        self.refresh_cb = refresh_cb
         self._build()
 
     def _build(self):
@@ -893,6 +1050,20 @@ class FinancePanel(tk.Frame):
             val_lbl = tk.Label(card, text='—', fg=color, bg=BG3, font=F_MED_NUM)
             val_lbl.pack()
             self._stat_widgets[key] = val_lbl
+
+        # Bank
+        bank = tk.Frame(self, bg=BG3)
+        bank.pack(fill='x', padx=12, pady=4)
+        self._bank_lbl = tk.Label(bank, text='', fg=TEXT, bg=BG3, font=F_BODY, anchor='w')
+        self._bank_lbl.pack(side='left', padx=12, pady=8)
+        self._repay_btn = icon_btn(bank, 'Repay All You Can', lambda: self._bank(-1.0),
+                                   color='#1a3050', font=F_SMALL)
+        self._repay_btn.pack(side='right', padx=(3, 10))
+        self._borrow_btns = []
+        for text, share in (('Borrow the Maximum', 1.0), ('Borrow a Quarter', 0.25)):
+            b = icon_btn(bank, text, lambda k=share: self._bank(k), color=ACCENT, font=F_SMALL)
+            b.pack(side='right', padx=3)
+            self._borrow_btns.append(b)
 
         # Chart canvas
         tk.Label(self, text='MONTHLY PERFORMANCE', fg=GOLD, bg=BG2, font=F_SUBHEAD).pack(
@@ -925,25 +1096,40 @@ class FinancePanel(tk.Frame):
 
         self.refresh()
 
+    def _bank(self, share):
+        """Borrow a share of the remaining credit, or repay if negative."""
+        room = self.engine.credit_limit() - self.state.loan
+        ok, msg = self.engine.repay(self.state.loan) if share < 0 else self.engine.borrow(room * share)
+        if not ok:
+            messagebox.showinfo('Bank', msg, parent=self)
+        if self.refresh_cb:
+            self.refresh_cb()
+        self.refresh()
+
     def refresh(self):
         s = self.state
+        limit = self.engine.credit_limit()
+        interest = s.loan * self.engine.loan_rate() / 12
+        self._bank_lbl.config(
+            text=f'🏦  Loan: {short_money(s.loan)} of {short_money(limit)} available, '
+                 f'at {self.engine.loan_rate()*100:.0f}% a year'
+                 + (f'  ·  interest {short_money(interest)}/month' if s.loan else ''))
+        for b in self._borrow_btns:
+            b.config(state='normal' if limit - s.loan > 1 else 'disabled')
+        self._repay_btn.config(state='normal' if s.loan > 0 and s.cash > 0 else 'disabled')
         self._stat_widgets['cash'].config(text=money_str(s.cash))
         self._stat_widgets['worth'].config(text=money_str(s.net_worth))
         self._stat_widgets['pax'].config(text=pax_str(s.total_pax))
         self._stat_widgets['rep'].config(text=f'{s.reputation:.0f}/100')
 
-        for item in self._tree.get_children():
-            self._tree.delete(item)
         _MONTHS = ['Jan','Feb','Mar','Apr','May','Jun',
                    'Jul','Aug','Sep','Oct','Nov','Dec']
-        for rec in reversed(s.finance_history[-40:]):
-            tag = 'profit' if rec.profit >= 0 else 'loss'
-            month_name = _MONTHS[rec.month - 1] if 1 <= rec.month <= 12 else f'M{rec.month}'
-            self._tree.insert('', 'end',
-                values=(f'{month_name} {rec.year}',
-                        money_str(rec.revenue), money_str(rec.costs),
-                        money_str(rec.profit), money_str(rec.cash_end)),
-                tags=(tag,))
+        sync_tree(self._tree, [
+            (f'{rec.year}-{rec.month}',
+             (f'{_MONTHS[(rec.month - 1) % 12]} {rec.year}', money_str(rec.revenue),
+              money_str(rec.costs), money_str(rec.profit), money_str(rec.cash_end)),
+             'profit' if rec.profit >= 0 else 'loss')
+            for rec in reversed(s.finance_history[-40:])])
         self._tree.tag_configure('profit', foreground=GREEN)
         self._tree.tag_configure('loss',   foreground=RED)
 
@@ -954,9 +1140,9 @@ class FinancePanel(tk.Frame):
         c.delete('all')
         w = c.winfo_width() if c.winfo_width() > 1 else 600
         h = 180
-        pad = 50
+        pad = 58
 
-        history = self.state.finance_history[-20:]
+        history = self.state.finance_history[-36:]
         if not history:
             c.create_text(w//2, h//2, text='No data yet — let some time pass!',
                            fill=MUTED, font=F_SMALL)
@@ -964,7 +1150,7 @@ class FinancePanel(tk.Frame):
 
         rev_vals = [r.revenue for r in history]
         cost_vals = [r.costs for r in history]
-        all_vals = rev_vals + cost_vals
+        all_vals = rev_vals + cost_vals + [r.profit for r in history]
         mn = min(all_vals + [0])
         mx = max(all_vals + [0.01])
 
@@ -976,11 +1162,13 @@ class FinancePanel(tk.Frame):
         c.create_line(pad, y0, w-pad, y0, fill=BORDER, dash=(4, 4))
 
         n = len(history)
+        slot = (w - 2*pad) / n
+
         def vx(i):
-            return pad + i / max(1, n-1) * (w - 2*pad)
+            return pad + (i + 0.5) * slot
 
         # Revenue bars
-        bar_w = max(3, (w - 2*pad) / max(1, n) - 2)
+        bar_w = max(3, min(46, slot - 2))
         for i, rec in enumerate(history):
             x = vx(i)
             y_r = vy(rec.revenue)
@@ -1000,8 +1188,8 @@ class FinancePanel(tk.Frame):
             c.create_line(*pts, fill=GOLD, width=2, smooth=True)
 
         # Labels
-        c.create_text(pad-2, vy(mx), text=money_str(mx), fill=TEXT2, font=F_SMALL, anchor='e')
-        c.create_text(pad-2, vy(mn), text=money_str(mn), fill=TEXT2, font=F_SMALL, anchor='e')
+        c.create_text(pad-2, vy(mx), text=short_money(mx), fill=TEXT2, font=F_SMALL, anchor='e')
+        c.create_text(pad-2, vy(mn), text=short_money(mn), fill=TEXT2, font=F_SMALL, anchor='e')
         c.create_text(pad+5, 8, text='■ Revenue', fill=ACCENT, font=F_SMALL, anchor='w')
         c.create_text(pad+90, 8, text='■ Costs', fill='#e05050', font=F_SMALL, anchor='w')
         c.create_text(pad+170, 8, text='— Profit', fill=GOLD, font=F_SMALL, anchor='w')
@@ -1031,7 +1219,7 @@ class EventsPanel(tk.Frame):
         self._text.pack(side='left', fill='both', expand=True)
         sb.config(command=self._text.yview)
 
-        self._text.tag_configure('event', foreground=ORANGE, font=(_SANS if True else 'Helvetica', 11, 'bold'))
+        self._text.tag_configure('event', foreground=ORANGE, font=('Helvetica', 11, 'bold'))
         self._text.tag_configure('news', foreground=TEXT)
         self._text.tag_configure('info', foreground=TEXT2)
 
@@ -1046,17 +1234,20 @@ class EventsPanel(tk.Frame):
         self._timeline.column('event', width=400, anchor='w')
         self._timeline.pack(fill='x', padx=8, pady=4)
 
-        from engine import HISTORICAL_EVENTS
-        for yr, desc, _, _ in HISTORICAL_EVENTS:
-            past = yr <= self.state.year
-            self._timeline.insert('', 'end', values=(yr, desc),
-                                   tags=('past' if past else 'future',))
+        for ev in HISTORICAL_EVENTS:
+            self._timeline.insert('', 'end', iid=str(ev.year), values=(ev.year, ev.text), tags=('future',))
         self._timeline.tag_configure('past', foreground=TEXT2)
         self._timeline.tag_configure('future', foreground=MUTED)
 
+        self._shown = None
         self.refresh()
 
     def refresh(self):
+        if self._shown == (len(self.state.events_log), self.state.events_log[-1:]):
+            return
+        self._shown = (len(self.state.events_log), self.state.events_log[-1:])
+        for ev in HISTORICAL_EVENTS:
+            self._timeline.item(str(ev.year), tags=('past' if ev.year <= self.state.year else 'future',))
         self._text.config(state='normal')
         self._text.delete('1.0', 'end')
         for entry in reversed(self.state.events_log):
@@ -1145,15 +1336,12 @@ class ResearchPanel(tk.Frame):
         self.refresh()
 
     def refresh(self):
-        s = self.state
         self._populate_projects()
         self._update_progress()
+        self._on_proj_select(None)
 
     def _populate_projects(self):
-        sel = self._proj_tree.selection()
-        for item in self._proj_tree.get_children():
-            self._proj_tree.delete(item)
-
+        rows = []
         for proj in RESEARCH_PROJECTS:
             completed = proj.id in self.state.completed_research
             active = proj.id == self.state.active_research
@@ -1174,22 +1362,17 @@ class ResearchPanel(tk.Frame):
                 status_icon = '○'
                 tag = 'avail'
 
-            cost_str = f'${proj.cost_m:.0f}M'
+            cost_str = short_money(proj.cost_m * 1e6)
             dur_str = f'{proj.duration_days}d'
             era_str = str(proj.era_min)
 
-            self._proj_tree.insert('', 'end', iid=proj.id,
-                values=(status_icon, proj.name, cost_str, dur_str, era_str),
-                tags=(tag,))
+            rows.append((proj.id, (status_icon, proj.name, cost_str, dur_str, era_str), tag))
+        sync_tree(self._proj_tree, rows)
 
         self._proj_tree.tag_configure('done',   foreground=MUTED)
         self._proj_tree.tag_configure('active', foreground=ACCENT2)
         self._proj_tree.tag_configure('locked', foreground=MUTED)
         self._proj_tree.tag_configure('avail',  foreground=TEXT)
-
-        for iid in sel:
-            if self._proj_tree.exists(iid):
-                self._proj_tree.selection_set(iid)
 
     def _update_progress(self):
         s = self.state
@@ -1273,7 +1456,7 @@ class ResearchPanel(tk.Frame):
             f'🔬 {proj.name}\n'
             f'{sep}\n\n'
             f'{proj.description}\n\n'
-            f'💰  Cost: ${proj.cost_m:.0f}M\n'
+            f'💰  Cost: {short_money(proj.cost_m * 1e6)}\n'
             f'⏱  Duration: {proj.duration_days} days\n'
             f'📅  Available: {proj.era_min}+\n'
             f'{prereq_line}\n'
@@ -1311,5 +1494,3 @@ class ResearchPanel(tk.Frame):
                 self.refresh_cb()
             self.refresh()
 
-
-_SANS = 'Helvetica'

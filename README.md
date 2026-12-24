@@ -6,22 +6,27 @@
 
 ## Overview
 
-**Airline Empire** is a turn-based airline management game written in Python with a Tkinter GUI. Starting anywhere from 1903 to 2040, you build a global airline from scratch — buying aircraft, opening routes, pricing tickets, and surviving the economic shocks that shaped real aviation history.
+**Airline Empire** is a real-time airline management game written in Python with a Tkinter GUI. Starting anywhere from 1903 to 2040, you build a global airline from scratch — buying aircraft, opening routes, pricing tickets, and surviving the economic shocks that shaped real aviation history.
 
 The game spans eight distinct aircraft eras, featuring **63 real aircraft** (Wright Flyer through to a Mach 5 Hermeus Halcyon), **52 world airports**, and historically accurate events that hit your bottom line exactly when they should.
 
 ---
 
+![The world map](docs/map.png)
+
 ## Features
 
 - **63 aircraft** across eight eras, from the 1903 Wright Flyer to 2050 hydrogen flying wings
-- **52 world airports** with an interactive equirectangular world map
-- **Route management** — open, price, and staff any city pair
-- **Fleet management** — buy, sell, assign, and configure cabin layouts per aircraft
-- **Research tree** — unlock Premium Economy, Business Class, First Class, and Supersonic First
-- **Historical events** — WWII, oil crises, deregulation, 9/11, COVID, and more trigger automatically in the correct year
-- **Finance panel** — quarterly P&L, net worth chart, full transaction history
-- **Save / load** — persist your airline across sessions
+- **52 world airports** on a zoomable map with real coastlines
+- **Rival airlines** that open routes, fight fare wars, go bust, and can be bought outright
+- **Fares that matter**: passengers compare your price with the going rate and with your rivals
+- **History with teeth**: wars, oil shocks, 9/11 and COVID move demand and fuel for months or years
+- **Decisions**: strikes, film crews, suspicious charters and the olive memo
+- **Goals** from your first flight to the last airline standing, with cash rewards
+- **Bank loans**, and 180 days to climb out of the red before the banks take over
+- **Fleet management** in bulk: buy, assign, refit, overhaul, or trade in many aircraft at once
+- **Research tree**: cabin classes, night flying, budget subsidiary, auto-pricing and more
+- **Save, load and a yearly autosave**
 
 ---
 
@@ -58,28 +63,33 @@ chmod +x run.sh && ./run.sh
 ## How to Play
 
 ### 1. Start a New Game
-Choose your airline name, hub airport, starting year (1903–2040), and difficulty.
+Choose your airline name, hub airport, starting year (1903–2040) and difficulty. The setup screen shows the aircraft and cash you get, and your best first route.
 
-### 2. Fleet Tab
-- Browse the aircraft market — only aircraft available in your current year are shown
-- Purchase aircraft and assign them to routes
-- Configure cabin layouts (Economy → Premium Economy → Business → First → Supersonic First)
-- Sell ageing aircraft to fund upgrades
+### 2. Open a Route
+Click a city on the map. The airport guide lists every destination with its demand, its rivals and the profit one of your aircraft would make there. **Open Route and Send Aircraft** does both at once.
 
-### 3. Routes Tab / World Map
-- Open routes between any two of the 52 airports
-- Click cities directly on the interactive map
-- Set ticket prices — lower fares attract more passengers; premium cabins earn multiples
-- Each active route requires at least one assigned aircraft
+### 3. Grow the Fleet
+- The **Fleet** tab shows what each type really costs to run and its best route from your hub
+- Shift-click or Ctrl-click to act on several aircraft together
+- **Replace with Market Pick** trades old aircraft in and keeps them on their routes
+- Auto-maintenance overhauls worn aircraft; old airframes still get dearer every year
 
-### 4. Advance Time
-Click **Next Quarter** to advance 3 months:
-- Revenue = passengers × ticket price × load-factor
-- Costs = per-aircraft operating costs + overhead
-- Historical events fire automatically, buffing or penalising your airline
+### 4. Run the Routes
+- The **Routes** tab shows how full each route is, what it earns, and what to do about it
+- **Set Ticket Price** previews load, market share and profit as you drag the slider
+- Routes through your hub feed each other: the more you have, the more connecting traffic you get
 
-### 5. Research Tab
-Invest in R&D to unlock new cabin classes and gain competitive advantages.
+### 5. Watch the World
+- The top bar shows world demand and the fuel price. When a crisis hits, park aircraft (they cost far less on the ground), cut fares or borrow
+- The **Rivals** tab is the league table. Buying a rival brings you its aircraft and routes
+
+### Keys
+
+| Key | Does |
+|-----|------|
+| Space | Pause and resume |
+| 1 to 5 | Game speed |
+| M F R V B T N | Map, Fleet, Routes, Rivals, Finance, Research, News |
 
 ---
 
@@ -102,12 +112,18 @@ Invest in R&D to unlock new cabin classes and gain competitive advantages.
 
 ```
 airlinesim/
-├── main.py          # Application entry point, main menu, game loop
-├── engine.py        # Game state, simulation logic, research projects
+├── main.py          # Application entry point, menus, game screen and loop
+├── engine.py        # Game state and simulation: flights, money, research
+├── economy.py       # Fares, demand, fuel, running costs and historical shocks
+├── rivals.py        # Computer-run airlines
+├── story.py         # Goals and decisions
+├── saves.py         # Saving, loading and upgrading old saves
 ├── data.py          # Aircraft database (63 aircraft) and 52-city airport database
-├── panels.py        # Fleet, Routes, Finance, Events, and Research UI panels
+├── world_outline.py # Coastlines (Natural Earth, public domain)
 ├── map_widget.py    # Interactive world map canvas widget
+├── panels.py        # Fleet, Routes, Rivals, Finance, Research and News panels
 ├── ui_theme.py      # Colour palette, fonts, and shared UI helpers
+├── tests/           # python3 -m unittest discover tests
 └── run.sh           # Cross-platform Python launcher script
 ```
 

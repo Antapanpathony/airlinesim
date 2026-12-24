@@ -133,14 +133,115 @@ def colored_label(parent, text, color=TEXT, font=F_BODY, bg=BG2, **kw):
     return tk.Label(parent, text=text, fg=color, bg=bg, font=font, **kw)
 
 
+class FlatButton(tk.Label):
+    """A flat, coloured button that looks the same on every platform.
+
+    tk.Button ignores its background colour on macOS, which left white text on
+    near-white buttons. A label honours its colours everywhere.
+    """
+
+    def __init__(self, parent, text='', command=None, bg=ACCENT, fg=WHITE, font=F_BODY,
+                 activebackground=None, activeforeground=None, state='normal', **kw):
+        for unused in ('relief', 'bd'):
+            kw.pop(unused, None)
+        super().__init__(parent, text=text, bg=bg, fg=fg, font=font, **kw)
+        self._command = command
+        self._colors = (bg, fg)
+        self._hover = (activebackground, activeforeground)
+        self._state = 'normal'
+        self.bind('<Enter>', self._on_enter)
+        self.bind('<Leave>', self._on_leave)
+        self.bind('<ButtonRelease-1>', self._on_click)
+        self.config(state=state)
+
+    def config(self, **kw):
+        if 'command' in kw:
+            self._command = kw.pop('command')
+        state = kw.pop('state', None)
+        if 'bg' in kw or 'fg' in kw:
+            self._colors = (kw.pop('bg', self._colors[0]), kw.pop('fg', self._colors[1]))
+            self._paint()
+        if state is not None:
+            self._state = state
+            super().config(cursor='hand2' if state == 'normal' else '')
+            self._paint()
+        if kw:
+            super().config(**kw)
+
+    configure = config
+
+    def _paint(self, hover=False):
+        bg, fg = self._colors
+        if self._state != 'normal':
+            bg, fg = BG2, MUTED
+        elif hover:
+            bg = self._hover[0] or lerp_color(bg, WHITE, 0.18)
+            fg = self._hover[1] or fg
+        super().config(bg=bg, fg=fg)
+
+    def _on_enter(self, _):
+        self._paint(hover=True)
+
+    def _on_leave(self, _):
+        self._paint()
+
+    def _on_click(self, event):
+        inside = 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height()
+        if inside and self._state == 'normal' and self._command:
+            self._command()
+
+    def invoke(self):
+        if self._state == 'normal' and self._command:
+            self._command()
+
+
 def icon_btn(parent, text, command=None, color=ACCENT, fg=WHITE, font=F_BODY,
              padx=14, pady=6, **kw):
-    btn = tk.Button(parent, text=text, command=command,
-                    bg=color, fg=fg, font=font,
-                    activebackground=ACCENT2, activeforeground=WHITE,
-                    relief='flat', bd=0, cursor='hand2',
-                    padx=padx, pady=pady, **kw)
-    return btn
+    return FlatButton(parent, text=text, command=command, bg=color, fg=fg, font=font,
+                      padx=padx, pady=pady, **kw)
+
+
+def sync_tree(tree: ttk.Treeview, rows):
+    """Make a Treeview show `rows` [(iid, values, tag)] with the fewest changes.
+
+    Rebuilding the whole list on every refresh lost the scroll position and fought
+    with the player's clicks; this only touches what is different.
+    """
+    wanted = [str(r[0]) for r in rows]
+    keep = set(wanted)
+    stale = [i for i in tree.get_children() if i not in keep]
+    if stale:
+        tree.delete(*stale)
+    for iid, values, tag in rows:
+        iid = str(iid)
+        values = tuple(str(v) for v in values)
+        if not tree.exists(iid):
+            tree.insert('', 'end', iid=iid, values=values, tags=(tag,))
+        elif tuple(map(str, tree.item(iid, 'values'))) != values or tree.item(iid, 'tags') != (tag,):
+            tree.item(iid, values=values, tags=(tag,))
+    if list(tree.get_children()) != wanted:
+        for i, iid in enumerate(wanted):
+            tree.move(iid, '', i)
+
+
+def show_dialog(dlg: tk.Toplevel, parent, width=None, height=None):
+    """Centre a dialog that was built while withdrawn, then show it modally.
+
+    Building it hidden avoids the empty zero-height windows seen on Wayland.
+    """
+    dlg.update_idletasks()
+    top = parent.winfo_toplevel()
+    w = width or dlg.winfo_reqwidth()
+    h = height or dlg.winfo_reqheight()
+    x = top.winfo_rootx() + (top.winfo_width() - w) // 2
+    y = top.winfo_rooty() + (top.winfo_height() - h) // 2
+    dlg.geometry(f'{w}x{h}+{max(0, x)}+{max(0, y)}')
+    dlg.deiconify()
+    dlg.lift()
+    dlg.wait_visibility()
+    dlg.grab_set()
+    dlg.focus_set()
+    dlg.bind('<Escape>', lambda e: dlg.event_generate('<<Cancel>>'))
 
 
 def rounded_frame(parent, bg=BG3, **kw):
@@ -162,8 +263,20 @@ def money_str(amount: float) -> str:
     return f'${amount:,.0f}'
 
 
+def short_money(amount: float) -> str:
+    """$1.2B / $340M / $56K: for places where every digit would be noise."""
+    sign, a = ('-' if amount < 0 else ''), abs(amount)
+    for size, unit in ((1e12, 'T'), (1e9, 'B'), (1e6, 'M'), (1e3, 'K')):
+        if a >= size:
+            n = a / size
+            return f'{sign}${n:.0f}{unit}' if n >= 100 else f'{sign}${n:.1f}{unit}'
+    return f'{sign}${a:.0f}'
+
+
 def pax_str(n: int) -> str:
-    if n >= 1_000_000:
+    if n >= 1_000_000_000:
+        return f'{n/1_000_000_000:.2f}B'
+    elif n >= 1_000_000:
         return f'{n/1_000_000:.1f}M'
     elif n >= 1000:
         return f'{n/1000:.0f}K'
