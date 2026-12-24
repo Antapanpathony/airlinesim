@@ -1,5 +1,7 @@
 """Aircraft and city database for Airline Empire"""
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import List, Optional
 
 @dataclass
@@ -175,20 +177,44 @@ CITIES: List[City] = [
 
 CITY_DICT = {c.code: c for c in CITIES}
 
+AIRCRAFT_BY_ID = {a.id: a for a in AIRCRAFT_DB}
+
+# World region per country, used by regional shocks and the "five continents" goal.
+_REGION_COUNTRIES = {
+    'North America': ('USA', 'Canada', 'Mexico'),
+    'South America': ('Brazil', 'Argentina', 'Chile', 'Colombia', 'Peru'),
+    'Europe':        ('UK', 'France', 'Germany', 'Netherlands', 'Spain', 'Italy',
+                      'Switzerland', 'Turkey', 'Russia', 'Sweden', 'Denmark', 'Finland'),
+    'Middle East':   ('UAE', 'Qatar'),
+    'Africa':        ('Egypt', 'Kenya', 'S. Africa', 'Nigeria', 'Ethiopia'),
+    'Asia':          ('Japan', 'China', 'Singapore', 'Thailand', 'India',
+                      'South Korea', 'Malaysia'),
+    'Oceania':       ('Australia', 'New Zealand'),
+}
+_COUNTRY_REGION = {c: r for r, cs in _REGION_COUNTRIES.items() for c in cs}
+CITY_REGION = {c.code: _COUNTRY_REGION[c.country] for c in CITIES}
+
+
 def get_aircraft(ac_id: str) -> Optional[Aircraft]:
-    for a in AIRCRAFT_DB:
-        if a.id == ac_id:
-            return a
-    return None
+    return AIRCRAFT_BY_ID.get(ac_id)
 
 def available_aircraft(year: int) -> List[Aircraft]:
     return [a for a in AIRCRAFT_DB if a.year <= year]
 
 def great_circle_km(lat1, lon1, lat2, lon2) -> float:
-    import math
     R = 6371
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     dphi = math.radians(lat2 - lat1)
     dlam = math.radians(lon2 - lon1)
     a = math.sin(dphi/2)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(dlam/2)**2
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
+
+@lru_cache(maxsize=None)
+def city_distance(a: str, b: str) -> float:
+    """Great-circle distance in km between two airport codes."""
+    c1, c2 = CITY_DICT[a], CITY_DICT[b]
+    return great_circle_km(c1.lat, c1.lon, c2.lat, c2.lon)
+
+def in_range(ac: Aircraft, dist_km: float) -> bool:
+    """range_km of -1 means unlimited (suborbital)."""
+    return ac.range_km <= 0 or dist_km <= ac.range_km

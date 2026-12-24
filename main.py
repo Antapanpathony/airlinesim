@@ -5,27 +5,28 @@
 ║   Build your airline from biplane to hypersonic      ║
 ╚══════════════════════════════════════════════════════╝
 """
-import tkinter as tk
-from tkinter import ttk, messagebox
-import sys
 import os
-import json
 import random
+import sys
 import time
+import tkinter as tk
+from tkinter import messagebox, ttk
 
 # Ensure local modules are importable
-sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from ui_theme import *
+import guide
+import saves
+import story
 from data import CITIES, CITY_DICT, get_aircraft
-from ui_theme import money_str, pax_str
-from engine import GameState, GameEngine, ActiveFlight, FinancialRecord, OwnedAircraft, Route, new_game
+from engine import GameEngine, GameState, new_game, opening_outlook, starting_position
 from map_widget import WorldMap
-from panels import FleetPanel, RoutesPanel, FinancePanel, EventsPanel, ResearchPanel
+from panels import (EventsPanel, FinancePanel, FleetPanel, ResearchPanel, RivalsPanel,
+                    RoutesPanel, confirm_send)
+from ui_theme import *
 
-SAVE_FILE = os.path.join(os.path.dirname(__file__), 'save.json')
 APP_TITLE = 'Airline Empire  ·  1900 – 2050'
-VERSION   = '1.0'
+VERSION   = '2.0'
 
 # ─────────────────────────────────────────────────────────────────────────────
 # MAIN MENU SCREEN
@@ -82,11 +83,11 @@ class MainMenuScreen(tk.Frame):
         self._make_btn(btns, '✖   QUIT', self.on_quit, '#2a1a1a', RED, 13).pack(
             fill='x', pady=4)
 
-        tk.Label(logo_frame, text=f'v{VERSION}  —  All aircraft historically verified',
+        tk.Label(logo_frame, text=f'v{VERSION}  —  Mind the rivals',
                  fg=MUTED, bg=BG2, font=('Helvetica', 8)).pack(pady=(14, 0))
 
     def _make_btn(self, parent, text, cmd, bg, fg, fs):
-        return tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg,
+        return FlatButton(parent, text=text, command=cmd, bg=bg, fg=fg,
                          font=('Helvetica', fs, 'bold'), relief='flat', bd=0,
                          cursor='hand2', padx=30, pady=10,
                          activebackground=lerp_color(bg, WHITE, 0.2),
@@ -119,7 +120,6 @@ class MainMenuScreen(tk.Frame):
         # Horizon glow
         for i in range(20):
             t = i / 20
-            alpha = (1 - t) * 0.6
             col = lerp_color('#0a1e3a', '#1a4a7a', t)
             yh = int(h * 0.55 + i * 3)
             c.create_line(0, yh, w, yh, fill=col, width=3)
@@ -161,7 +161,7 @@ class SetupScreen(tk.Frame):
         self._build()
 
     def _build(self):
-        tk.Button(self, text='← Back', command=self.on_back,
+        FlatButton(self, text='← Back', command=self.on_back,
                   bg=BG2, fg=TEXT2, font=('Helvetica',10), relief='flat',
                   cursor='hand2', padx=10, pady=5).pack(anchor='nw', padx=10, pady=10)
 
@@ -212,14 +212,26 @@ class SetupScreen(tk.Frame):
         diff_frame = lambda p: self._make_diff_frame(p)
         row('Difficulty:', diff_frame, 3)
 
+        self._guide_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(center, text='Guide me through the first year', variable=self._guide_var,
+                       bg=BG2, fg=TEXT, selectcolor=BG3, activebackground=BG2, activeforeground=WHITE,
+                       font=('Helvetica', 11), highlightthickness=0, cursor='hand2').pack(pady=(8, 0))
+        self._brief_lbl = tk.Label(center, text='', fg=TEXT, bg=BG2, font=('Helvetica', 10),
+                                   justify='center', height=5, wraplength=500)
+        self._brief_lbl.pack(pady=(8, 0))
+        for var in (self._year_var, self._hub_var, self._diff_var):
+            var.trace_add('write', self._update_brief)
+
         separator(center).pack(fill='x', pady=16)
 
         # Start button
-        tk.Button(center, text='✈   LAUNCH AIRLINE',
+        self._start_btn = FlatButton(center, text='✈   LAUNCH AIRLINE',
                   command=self._on_start_click,
                   bg=GOLD, fg=BG, font=('Helvetica',15,'bold'),
                   relief='flat', cursor='hand2', padx=30, pady=12,
-                  activebackground='#f0c060', activeforeground=BG).pack(fill='x')
+                  activebackground='#f0c060', activeforeground=BG)
+        self._start_btn.pack(fill='x')
+        self._update_brief()
 
     def _make_year_frame(self, parent):
         f = tk.Frame(parent, bg=BG2)
@@ -227,41 +239,64 @@ class SetupScreen(tk.Frame):
                                      from_=1903, to=2040, orient='horizontal',
                                      length=220, bg=BG2, fg=TEXT, troughcolor=BG3,
                                      highlightthickness=0, font=('Helvetica',9),
-                                     activebackground=ACCENT, sliderrelief='flat',
-                                     command=self._update_year_label)
+                                     activebackground=ACCENT, sliderrelief='flat')
         self._year_scale.pack(side='left')
         self._year_lbl = tk.Label(f, text='1960', fg=GOLD, bg=BG2,
                                    font=('Helvetica',13,'bold'), width=5)
         self._year_lbl.pack(side='left', padx=6)
         return f
 
-    def _update_year_label(self, val):
-        self._year_lbl.config(text=str(int(float(val))))
-
     def _make_diff_frame(self, parent):
         f = tk.Frame(parent, bg=BG2)
-        diffs = [
-            ('easy',   'Easy',   GREEN,  '$25,000,000 starting budget'),
-            ('normal', 'Normal', ACCENT2,'$10,000,000 starting budget'),
-            ('hard',   'Hard',   ORANGE, '$5,000,000 starting budget'),
-            ('tycoon', 'Tycoon', RED,    '$2,000,000 — no mercy'),
-        ]
-        for val, label, color, tip in diffs:
+        diffs = [('relaxed', 'Relaxed', GOLD), ('easy', 'Easy', GREEN), ('normal', 'Normal', ACCENT2),
+                 ('hard', 'Hard', ORANGE), ('tycoon', 'Tycoon', RED)]
+        for val, label, color in diffs:
             btn = tk.Radiobutton(f, text=label, variable=self._diff_var, value=val,
                                   bg=BG2, fg=color, activebackground=BG2,
+                                  activeforeground=color,
                                   selectcolor=BG3, font=('Helvetica',10,'bold'),
                                   indicatoron=True, cursor='hand2')
             btn.pack(side='left', padx=6)
         return f
+
+    def _hub_code(self):
+        return self._hub_var.get()[:3]
+
+    _DIFF_NOTES = {
+        'relaxed': 'Relaxed: small rivals, milder crises, and you cannot go bankrupt.',
+        'easy': 'Easy: smaller rivals, cheap loans and plenty of cash.',
+        'normal': 'Normal: rivals at full size. Six months in the red ends the game.',
+        'hard': 'Hard: bigger rivals, thinner margins, dearer loans.',
+        'tycoon': 'Tycoon: one aircraft, pocket money and no mercy.',
+    }
+
+    def _update_brief(self, *_):
+        """Say what this start really gives you before you commit to it."""
+        year = self._year_var.get()
+        self._year_lbl.config(text=str(year))
+        ac, cash, reach = starting_position(self._hub_code(), year, self._diff_var.get())
+        hub = CITY_DICT[self._hub_code()].name
+        if reach == 0:
+            self._brief_lbl.config(fg=RED, text=(
+                f'In {year} no aircraft can reach another city from {hub}. '
+                'Pick a later year or a less lonely hub.'))
+        else:
+            best = opening_outlook(self._hub_code(), year, self._diff_var.get())
+            good = best and best['profit'] > 0
+            tip = (f'Best first route: {CITY_DICT[best["dest"]].name}, about {short_money(best["profit"])} a month.'
+                   if good else 'Too few people fly from here yet for any route to pay. Brave.')
+            self._brief_lbl.config(fg=TEXT if good else ORANGE, text=(
+                f'You start with one {ac.name}, {money_str(cash)} in cash '
+                f'and {reach} {"city" if reach == 1 else "cities"} in range of {hub}.\n{tip}\n{self._DIFF_NOTES[self._diff_var.get()]}'))
+        self._start_btn.config(state='normal' if reach else 'disabled')
 
     def _on_start_click(self):
         name = self._name_var.get().strip()
         if not name:
             messagebox.showwarning('Missing Name', 'Please enter an airline name.', parent=self)
             return
-        hub_str = self._hub_var.get()
-        hub_code = hub_str.split(' — ')[0].strip() if ' — ' in hub_str else hub_str[:3].upper()
-        self.on_start(name, hub_code, self._year_var.get(), self._diff_var.get())
+        self.on_start(name, self._hub_code(), self._year_var.get(), self._diff_var.get(),
+                      self._guide_var.get())
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -269,9 +304,9 @@ class SetupScreen(tk.Frame):
 # ─────────────────────────────────────────────────────────────────────────────
 # Game-speed levels: game-hours per real-second
 #  0=paused, 1x=6h/s (1 day≈4s), 2x=24h/s (1 day=1s),
-#  4x=96h/s (fast-forward), 8x=384h/s (max)
-_SPEED_GH = [0, 6, 24, 96, 384]
-_SPEED_LABELS = ['⏸', '1×', '2×', '4×', '8×']
+#  4x=96h/s (fast-forward), 8x=384h/s, 16x=960h/s (a year in 9 seconds)
+_SPEED_GH = [0, 6, 24, 96, 384, 960]
+_SPEED_LABELS = ['⏸', '1×', '2×', '4×', '8×', '16×']
 
 
 class GameScreen(tk.Frame):
@@ -281,13 +316,23 @@ class GameScreen(tk.Frame):
         self.engine = engine
         self.on_menu = on_menu
         self._active_tab = 'map'
-        self._speed_idx = 1          # default 1×
+        # A guided game starts paused, so there is time to read the first step.
+        fresh = state.guide and state.game_day == 0
+        self._speed_idx = 0 if fresh else 1
         self._last_tick = time.time()
         self._loop_id   = None
         self._popup_open = False
-        self._map_tick  = 0
+        self._resume_idx = 1         # speed that Space goes back to
+        self._panel_tick = 0
+        self._ticker = []            # (kind, text) waiting for their turn on screen
+        self._ticker_until = 0.0
+        self._step = None            # what the guide suggests now
+        self._guide_day = -1e9       # game day and clock time of its last look
+        self._guide_time = 0.0
+        self._autosaved_year = state.year
         self._build()
         self.refresh_all()
+        self._bind_keys()
         self._start_loop()
 
     def _build(self):
@@ -313,9 +358,12 @@ class GameScreen(tk.Frame):
         self._sidebar.pack_propagate(False)
         self._build_sidebar()
 
-        # Content area
-        self._content = tk.Frame(main, bg=BG2)
-        self._content.pack(side='left', fill='both', expand=True)
+        # Content area, with room for the guide above it
+        right = tk.Frame(main, bg=BG2)
+        right.pack(side='left', fill='both', expand=True)
+        self._build_guide(right)
+        self._content = tk.Frame(right, bg=BG2)
+        self._content.pack(side='top', fill='both', expand=True)
 
         self._panels = {}
         self._build_panels()
@@ -342,15 +390,18 @@ class GameScreen(tk.Frame):
 
         self._stat_lbls = {}
         for col, (label, key, fg) in enumerate([
-            ('YEAR',  'year',  ACCENT2),
-            ('CASH',  'cash',  GOLD),
-            ('FLEET', 'fleet', TEXT),
-            ('ROUTES','routes',TEXT),
-            ('REP',   'rep',   GREEN),
-            ('PAX',   'pax',   TEXT2),
+            ('DATE',      'year',   ACCENT2),
+            ('CASH',      'cash',   GOLD),
+            ('PROFIT/MO', 'profit', GREEN),
+            ('FLEET',     'fleet',  TEXT),
+            ('ROUTES',    'routes', TEXT),
+            ('WORLD RANK','rank',   GOLD),
+            ('REPUTATION','rep',    GREEN),
+            ('DEMAND',    'demand', TEXT),
+            ('FUEL PRICE','fuel',   TEXT),
         ]):
             cell = tk.Frame(stats_frame, bg=BG2)
-            cell.grid(row=0, column=col, padx=14)
+            cell.grid(row=0, column=col, padx=11)
             tk.Label(cell, text=label, fg=MUTED, bg=BG2,
                      font=('Helvetica',7,'bold')).pack()
             lbl = tk.Label(cell, text='—', fg=fg, bg=BG2,
@@ -361,10 +412,13 @@ class GameScreen(tk.Frame):
         # Right: buttons
         right = tk.Frame(tb, bg=BG2)
         right.pack(side='right', padx=10, pady=8)
-        tk.Button(right, text='💾 Save', command=self._save,
+        self._guide_btn = FlatButton(right, text='💡 Guide', command=self._toggle_guide,
+                                     bg=BG3, fg=TEXT2, font=('Helvetica', 9), padx=8, pady=4)
+        self._guide_btn.pack(side='left', padx=2)
+        FlatButton(right, text='💾 Save', command=self._save,
                   bg=BG3, fg=TEXT2, font=('Helvetica',9), relief='flat',
                   cursor='hand2', padx=8, pady=4).pack(side='left', padx=2)
-        tk.Button(right, text='🏠 Menu', command=self.on_menu,
+        FlatButton(right, text='🏠 Menu', command=self._leave,
                   bg=BG3, fg=TEXT2, font=('Helvetica',9), relief='flat',
                   cursor='hand2', padx=8, pady=4).pack(side='left', padx=2)
 
@@ -377,14 +431,25 @@ class GameScreen(tk.Frame):
 
         self._stat_lbls['year'].config(text=s.date_str())
         self._stat_lbls['cash'].config(
-            text=money_str(s.cash),
+            text=money_str(s.cash) if abs(s.cash) < 1e10 else short_money(s.cash),
             fg=GOLD if s.cash >= 0 else RED)
+        last = s.finance_history[-1].profit if s.finance_history else 0.0
+        self._stat_lbls['profit'].config(text=short_money(last), fg=GREEN if last >= 0 else RED)
+        rivals = [r for r in s.rivals if r.status == 'active']
+        rank = 1 + sum(1 for r in rivals if r.weekly_pax > s.weekly_pax)
+        self._stat_lbls['rank'].config(text=f'{rank} of {len(rivals) + 1}')
+        climate = self.engine.climate
+        self._stat_lbls['demand'].config(
+            text=f'{climate.world_demand*100:.0f}%',
+            fg=RED if climate.world_demand < 0.85 else GREEN if climate.world_demand > 1.05 else TEXT)
+        self._stat_lbls['fuel'].config(
+            text=f'{climate.fuel*100:.0f}%',
+            fg=RED if climate.fuel > 1.2 else GREEN if climate.fuel < 0.95 else TEXT)
         self._stat_lbls['fleet'].config(text=str(len(s.fleet)))
         self._stat_lbls['routes'].config(text=str(len(s.routes)))
         self._stat_lbls['rep'].config(
             text=f'{s.reputation:.0f}%',
             fg=GREEN if s.reputation >= 60 else (ORANGE if s.reputation >= 30 else RED))
-        self._stat_lbls['pax'].config(text=pax_str(s.total_pax))
 
     # ── Sidebar ───────────────────────────────────────────────────────────────
     def _build_sidebar(self):
@@ -395,13 +460,14 @@ class GameScreen(tk.Frame):
             ('map',      '🗺',  'Map'),
             ('fleet',    '✈',   'Fleet'),
             ('routes',   '↔',   'Routes'),
+            ('rivals',   '🏁',  'Rivals'),
             ('finance',  '💰',  'Finance'),
             ('research', '🔬',  'Research'),
             ('events',   '📰',  'News'),
         ]
         self._nav_btns = {}
         for tab_id, icon, label in nav_items:
-            btn = tk.Button(sb,
+            btn = FlatButton(sb,
                 text=f'{icon}\n{label}',
                 command=lambda t=tab_id: self._show_tab(t),
                 bg=BG2, fg=TEXT2,
@@ -442,6 +508,14 @@ class GameScreen(tk.Frame):
         self._map_widget = WorldMap(map_outer, game_state=self.state,
                                      on_city_click=self._on_map_city_click)
         self._map_widget.pack(fill='both', expand=True)
+        tools = tk.Frame(map_outer, bg=BG2)
+        tools.place(relx=1.0, x=-12, y=12, anchor='ne')
+        for text, cmd in (('+', lambda: self._map_widget.zoom_centre(1.4)),
+                          ('−', lambda: self._map_widget.zoom_centre(1 / 1.4)),
+                          ('Whole world', self._map_widget.reset_view),
+                          ('Rivals on/off', self._map_widget.toggle_rivals)):
+            icon_btn(tools, text, cmd, color=BG3, fg=TEXT, font=F_SMALL, padx=9, pady=4).pack(
+                side='left', padx=1, pady=1)
         self._panels['map'] = map_outer
 
         # Fleet panel
@@ -456,7 +530,9 @@ class GameScreen(tk.Frame):
         self._panels['routes'] = routes_panel
 
         # Finance panel
-        finance_panel = FinancePanel(cont, self.state)
+        self._panels['rivals'] = RivalsPanel(cont, self.state, self.engine,
+                                             refresh_cb=self.refresh_all)
+        finance_panel = FinancePanel(cont, self.state, self.engine, refresh_cb=self.refresh_all)
         self._panels['finance'] = finance_panel
 
         # Research panel
@@ -473,116 +549,122 @@ class GameScreen(tk.Frame):
         self._show_airport_popup(city)
 
     def _show_airport_popup(self, city):
-        from ui_theme import BG2, BG3, GOLD, TEXT, TEXT2, MUTED, ACCENT, ACCENT2, GREEN, ORANGE, RED
-        from ui_theme import F_SUBHEAD, F_SMALL, F_BODY, icon_btn, money_str
-
+        """Airport guide: what a chosen aircraft type would earn from here."""
+        s, eng = self.state, self.engine
         popup = tk.Toplevel(self)
         popup.withdraw()
-        popup.title(f'{city.name} Airport Demand')
+        popup.title(f'{city.name} Airport')
         popup.configure(bg=BG2)
-        popup.transient(self)
-        popup.resizable(True, True)
+        popup.transient(self.winfo_toplevel())
 
-        _tier_names = {1: 'Mega Hub ★★★', 2: 'Major Hub ★★', 3: 'Regional ★'}
-        tier_str = _tier_names.get(city.hub_tier, '—')
-        tk.Label(popup,
-                 text=f'✈  {city.name}, {city.country}  ({city.code})',
+        tiers = {1: 'Mega Hub ★★★', 2: 'Major Hub ★★', 3: 'Regional ★'}
+        tk.Label(popup, text=f'✈  {city.name}, {city.country}  ({city.code})',
                  fg=GOLD, bg=BG2, font=F_SUBHEAD).pack(padx=16, pady=(12, 2))
-        tk.Label(popup,
-                 text=f'{tier_str}  ·  Population: {city.population_m:.1f}M',
+        tk.Label(popup, text=f'{tiers.get(city.hub_tier, "—")}  ·  Population: {city.population_m:.1f}M',
                  fg=TEXT2, bg=BG2, font=F_SMALL).pack(padx=16, pady=(0, 6))
 
-        from tkinter import ttk
-        frm = tk.Frame(popup, bg=BG2)
-        frm.pack(fill='both', expand=True, padx=12, pady=4)
+        # Types you own, parked ones first
+        parked = {}
+        for o in s.fleet:
+            parked.setdefault(o.ac_id, 0)
+            parked[o.ac_id] += o.assigned_route is None
+        types = sorted(parked, key=lambda i: (-parked[i], -get_aircraft(i).year))
+        labels = {f'{get_aircraft(i).name}  ({parked[i]} parked)': i for i in types}
+        pick = tk.Frame(popup, bg=BG2)
+        pick.pack(fill='x', padx=14)
+        type_var = tk.StringVar(value=next(iter(labels), ''))
+        if labels:
+            tk.Label(pick, text='Show profit for:', fg=TEXT2, bg=BG2, font=F_SMALL).pack(side='left')
+            box = ttk.Combobox(pick, textvariable=type_var, values=list(labels), width=38,
+                               state='readonly', font=F_SMALL)
+            box.pack(side='left', padx=6)
+            box.bind('<<ComboboxSelected>>', lambda e: fill())
 
-        cols = ('dest', 'dist', 'demand', 'budget_demand', 'status')
-        tree = ttk.Treeview(frm, columns=cols, show='headings',
-                             selectmode='browse', style='Treeview', height=14)
-        hdrs = [('dest', 'Destination', 160), ('dist', 'Distance', 80),
-                ('demand', 'Daily Demand', 90), ('budget_demand', 'Budget Demand', 100),
-                ('status', 'Route', 70)]
-        for col, hdr, w in hdrs:
+        btn_row = tk.Frame(popup, bg=BG2)
+        btn_row.pack(side='bottom', pady=(4, 12))
+        status_lbl = tk.Label(popup, text='Pick a destination. Profit is for one aircraft at the going rate.',
+                              fg=TEXT2, bg=BG2, font=F_SMALL)
+        status_lbl.pack(side='bottom', pady=(4, 0))
+
+        frm = tk.Frame(popup, bg=BG2)
+        frm.pack(fill='both', expand=True, padx=12, pady=6)
+        cols = ('dest', 'dist', 'demand', 'rivals', 'profit', 'status')
+        tree = ttk.Treeview(frm, columns=cols, show='headings', selectmode='browse', height=14)
+        for col, hdr, w in [('dest', 'Destination', 190), ('dist', 'Distance', 85),
+                            ('demand', 'Travellers/Day', 105), ('rivals', 'Rivals', 60),
+                            ('profit', 'Profit/Mo', 95), ('status', 'Route', 80)]:
             tree.heading(col, text=hdr)
             tree.column(col, width=w, anchor='center')
         tree.column('dest', anchor='w')
-
-        demand_data = self.engine.airport_demand_info(city.code)
-        for info in demand_data:
-            budget_d = info['daily_demand'] * 5
-            status = '✅ Open' if info['has_route'] else '—'
-            tag = 'open' if info['has_route'] else 'none'
-            tree.insert('', 'end',
-                values=(info['dest_name'], f"{info['dist_km']:.0f}km",
-                        f"{info['daily_demand']:,}", f"{budget_d:,}", status),
-                tags=(tag,))
-        tree.tag_configure('open', foreground=ACCENT2)
-        tree.tag_configure('none', foreground=TEXT2)
-
         sb = ttk.Scrollbar(frm, orient='vertical', command=tree.yview)
         tree.configure(yscrollcommand=sb.set)
-        tree.pack(side='left', fill='both', expand=True)
         sb.pack(side='right', fill='y')
+        tree.pack(side='left', fill='both', expand=True)
 
-        tk.Label(popup,
-                 text='💛 Budget Demand = 5× regular demand at ½ ticket price (requires Budget Subsidiary research)',
-                 fg=MUTED, bg=BG2, font=F_SMALL, wraplength=520).pack(padx=12, pady=(4, 2))
+        def chosen_type():
+            ac_id = labels.get(type_var.get())
+            return get_aircraft(ac_id) if ac_id else None
 
-        status_lbl = tk.Label(popup, text='Click a destination to open a route from here.',
-                              fg=TEXT2, bg=BG2, font=F_SMALL)
-        status_lbl.pack(pady=(2, 0))
+        def fill():
+            rows = []
+            for d in eng.airport_demand_info(city.code, chosen_type()):
+                profit = short_money(d['profit']) if d['profit'] is not None else (
+                    'too far' if not d['in_range'] else '—')
+                tag = ('open' if d['has_route'] else 'far' if not d['in_range'] else
+                       'good' if (d['profit'] or 0) > 0 else 'none')
+                rows.append((d['dest'], (d['dest_name'], f"{d['dist_km']:,.0f}km",
+                                         f"{d['daily_demand']:,}", len(d['rivals']) or '—', profit,
+                                         '✅ Open' if d['has_route'] else '—'), tag))
+            sync_tree(tree, rows)
+        for tag, color in (('open', ACCENT2), ('good', TEXT), ('none', TEXT2), ('far', MUTED)):
+            tree.tag_configure(tag, foreground=color)
+        fill()
+        tree.selection_set(tree.get_children()[0])
 
-        def _dest_code_for_row(iid):
-            item = tree.item(iid)
-            dest_name = item['values'][0]
-            for d in demand_data:
-                if d['dest_name'] == dest_name:
-                    return d['dest']
-            return None
-
-        def _on_row_click(event):
-            row = tree.identify_row(event.y)
-            if not row:
+        def open_route(assign):
+            sel = tree.selection()
+            if not sel:
                 return
-            tree.selection_set(row)
-            dest = _dest_code_for_row(row)
-            if not dest:
+            dest = sel[0]
+            route = next((r for r in s.routes if r.stops in ([city.code, dest], [dest, city.code])), None)
+            if route is None:
+                ok, msg = eng.open_route([city.code, dest])
+                if not ok:
+                    status_lbl.config(text=f'⚠ {msg}', fg=ORANGE)
+                    return
+                route = s.routes[-1]
+            elif not assign:
+                status_lbl.config(text='That route is already open', fg=ORANGE)
                 return
-            ok, msg = self.engine.open_route([city.code, dest])
-            if ok:
-                status_lbl.config(
-                    text=f'✅ Opened {city.code}→{dest}. Close this and assign aircraft.',
-                    fg=GREEN)
-                # Refresh the status column so the row shows "✅ Open"
-                for iid in tree.get_children():
-                    d_code = _dest_code_for_row(iid)
-                    if d_code == dest:
-                        vals = list(tree.item(iid, 'values'))
-                        vals[-1] = '✅ Open'
-                        tree.item(iid, values=vals, tags=('open',))
-                self._refresh_map()
-                rp = self._panels.get('routes')
-                if rp:
-                    rp.refresh()
-            else:
-                status_lbl.config(text=f'⚠ {msg}', fg=ORANGE)
+            text = f'✅ Opened {city.name} to {CITY_DICT[dest].name}. It needs an aircraft.'
+            if assign:
+                ac = chosen_type()
+                plane = next((o for o in s.fleet if ac and o.ac_id == ac.id and not o.assigned_route), None)
+                if plane is None:
+                    text = '⚠ The route is open, but none of these aircraft are parked. Buy one in Fleet.'
+                else:
+                    if confirm_send(popup, eng, route, [plane.serial]) == 0:
+                        self.refresh_all()
+                        fill()
+                        return
+                    ok, msg = eng.assign_aircraft(plane.serial, route.id)
+                    text = (f'✅ {plane.name} now flies {city.name} to {CITY_DICT[dest].name}'
+                            if ok else f'⚠ {msg}')
+            status_lbl.config(text=text, fg=GREEN if text.startswith('✅') else ORANGE)
+            self.refresh_all()
+            fill()
 
-        tree.bind('<ButtonRelease-1>', _on_row_click)
-
-        btn_row = tk.Frame(popup, bg=BG2)
-        btn_row.pack(pady=(4, 8))
-        icon_btn(btn_row, 'Close', popup.destroy,
-                 color='#3a3a3a', font=F_SMALL).pack()
-
-        popup.update_idletasks()
-        x = self.winfo_rootx() + (self.winfo_width() - popup.winfo_reqwidth()) // 2
-        y = self.winfo_rooty() + (self.winfo_height() - popup.winfo_reqheight()) // 2
-        popup.geometry(f'580x460+{x}+{y}')
-        popup.deiconify()
-        popup.grab_set()
+        icon_btn(btn_row, '✈  Open Route and Send Aircraft', lambda: open_route(True),
+                 color=GREEN, font=F_SMALL).pack(side='left', padx=4)
+        icon_btn(btn_row, 'Open Route Only', lambda: open_route(False),
+                 color=ACCENT, font=F_SMALL).pack(side='left', padx=4)
+        icon_btn(btn_row, 'Close', popup.destroy, color='#3a3a3a', font=F_SMALL).pack(side='left', padx=4)
+        tree.bind('<Double-Button-1>', lambda e: open_route(True) if tree.identify_row(e.y) else None)
+        popup.bind('<<Cancel>>', lambda e: popup.destroy())
+        show_dialog(popup, self, width=680, height=520)
 
     def _refresh_map(self):
-        self._map_widget.redraw()
+        self._map_widget.refresh()
 
     # ── Bottom bar ────────────────────────────────────────────────────────────
     def _build_botbar(self):
@@ -592,19 +674,14 @@ class GameScreen(tk.Frame):
                                      font=('Helvetica', 9), anchor='w')
         self._status_lbl.pack(side='left', padx=12, fill='y')
 
-        # Quick stats
-        self._qstat_lbl = tk.Label(bb, text='', fg=MUTED, bg=BG,
-                                    font=('Helvetica', 9), anchor='e')
-        self._qstat_lbl.pack(side='right', padx=14)
-
         # Speed controls
         speed_frame = tk.Frame(bb, bg=BG)
         speed_frame.pack(side='right', padx=4, pady=5)
-        tk.Label(speed_frame, text='SPEED:', fg=MUTED, bg=BG,
+        tk.Label(speed_frame, text='SPACE pauses   SPEED:', fg=MUTED, bg=BG,
                  font=('Helvetica', 8)).pack(side='left', padx=(0, 3))
         self._speed_btns = []
         for i, lbl in enumerate(_SPEED_LABELS):
-            btn = tk.Button(speed_frame, text=lbl,
+            btn = FlatButton(speed_frame, text=lbl,
                             command=lambda idx=i: self._set_speed(idx),
                             bg=BG3, fg=TEXT2,
                             font=('Helvetica', 10, 'bold'),
@@ -618,10 +695,94 @@ class GameScreen(tk.Frame):
     def _set_status(self, msg: str, color=TEXT2):
         self._status_lbl.config(text=msg, fg=color)
 
+    # ── Guide ─────────────────────────────────────────────────────────────────
+    def _build_guide(self, parent):
+        self._guide_bar = tk.Frame(parent, bg=BG3, height=74, highlightthickness=1,
+                                   highlightbackground=GOLD)
+        self._guide_bar.pack_propagate(False)       # a fixed height, so the map never jumps
+        hide = FlatButton(self._guide_bar, text='Turn Off', command=self._toggle_guide,
+                          bg=BG3, fg=TEXT2, font=F_SMALL, padx=8, pady=5)
+        hide.pack(side='right', padx=(0, 10))
+        self._guide_do = FlatButton(self._guide_bar, text='', command=self._do_step, bg=GREEN,
+                                    fg=WHITE, font=('Helvetica', 11, 'bold'), padx=16, pady=8)
+        words = tk.Frame(self._guide_bar, bg=BG3)
+        words.pack(side='left', fill='both', expand=True, padx=14, pady=7)
+        self._guide_title = tk.Label(words, fg=GOLD, bg=BG3, font=('Helvetica', 11, 'bold'), anchor='w')
+        self._guide_title.pack(fill='x')
+        self._guide_text = tk.Label(words, fg=TEXT, bg=BG3, font=('Helvetica', 10), anchor='nw',
+                                    justify='left')
+        self._guide_text.pack(fill='both', expand=True)
+        self._guide_text.bind('<Configure>', lambda e: self._guide_text.config(wraplength=max(200, e.width - 6)))
+
+    def _toggle_guide(self):
+        s = self.state
+        young = s.game_day < guide.FIRST_YEAR_DAYS
+        s.guide = '' if s.guide else ('year' if young else 'always')
+        self._refresh_guide()
+
+    def _refresh_guide(self):
+        """Look at the airline again and show the step that helps most now."""
+        on = bool(self.state.guide)
+        self._guide_btn.config(fg=GOLD if on else TEXT2)
+        self._guide_day, self._guide_time = self.state.game_day, time.time()
+        if not on:
+            self._step = None
+            self._guide_bar.pack_forget()
+            return
+        step = self._step = guide.next_step(self.engine, self._speed_idx)
+        self._guide_title.config(text=f'💡  {step.title}')
+        self._guide_text.config(text=step.text)
+        if step.button:
+            self._guide_do.config(text=step.button)
+            self._guide_do.pack(side='right', padx=10)
+        else:
+            self._guide_do.pack_forget()
+        if not self._guide_bar.winfo_manager():
+            self._guide_bar.pack(side='top', fill='x', padx=8, pady=(8, 0), before=self._content)
+
+    def _do_step(self):
+        step = self._step
+        if not step:
+            return
+        if step.speed:
+            self._set_speed(step.speed)
+        if step.act:
+            ok, msg = step.act()
+            self._set_status(msg, GREEN if ok else ORANGE)
+            self._ticker_until = time.time() + 3
+        self.refresh_all()
+
     # ── Speed controls ────────────────────────────────────────────────────────
     def _set_speed(self, idx: int):
+        if idx > 0:
+            self._resume_idx = idx
         self._speed_idx = idx
         self._update_speed_btns()
+        self._refresh_guide()
+
+    def _bind_keys(self):
+        """Space pauses, 1-5 set the speed, letters switch tabs."""
+        top = self.winfo_toplevel()
+        keys = {'<space>': lambda: self._set_speed(0 if self._speed_idx else self._resume_idx)}
+        for i in range(1, len(_SPEED_GH)):
+            keys[f'<Key-{i}>'] = lambda i=i: self._set_speed(i)
+        for key, tab in (('m', 'map'), ('f', 'fleet'), ('r', 'routes'), ('v', 'rivals'),
+                         ('b', 'finance'), ('t', 'research'), ('n', 'events')):
+            keys[key] = lambda t=tab: self._show_tab(t)
+
+        def guard(action):
+            def run(event):
+                # Not while a dialog is up or the player is typing. Tk hands over a
+                # bare string for widgets it made itself, like a dropdown list.
+                if isinstance(event.widget, str):
+                    return None
+                typing = isinstance(event.widget, (tk.Entry, tk.Spinbox, tk.Text, ttk.Combobox))
+                if event.widget.winfo_toplevel() is top and not typing and not self._popup_open:
+                    action()
+                    return 'break'
+                return None
+            return run
+        self._bound = [(seq, top.bind(seq, guard(action))) for seq, action in keys.items()]
 
     def _update_speed_btns(self):
         for i, btn in enumerate(self._speed_btns):
@@ -643,70 +804,119 @@ class GameScreen(tk.Frame):
         dt_real = min(now - self._last_tick, 0.5)  # cap at 0.5s to avoid huge jumps
         self._last_tick = now
 
-        gh_per_sec = _SPEED_GH[self._speed_idx]
-        delta_hours = dt_real * gh_per_sec
+        # Hold the clock while a dialog is open, so nobody decides against the clock.
+        modal = self.grab_current() is not None and self.grab_current().winfo_toplevel() is not self.winfo_toplevel()
+        delta_hours = 0.0 if modal or self._popup_open else dt_real * _SPEED_GH[self._speed_idx]
 
         if delta_hours > 0:
             result = self.engine.tick(delta_hours)
-
-            # Events popup (pause while showing)
-            if result['events'] and not self._popup_open:
-                self._show_events_popup(result['events'])
-
-            # Bankruptcy check
-            if self.state.cash < -50_000_000 and not self._popup_open:
-                self._speed_idx = 0
-                self._update_speed_btns()
-                self._popup_open = True
-                messagebox.showerror('BANKRUPTCY',
-                    f'{self.state.airline_name} has gone bankrupt!\n'
-                    f'Cash: {money_str(self.state.cash)}\n\n'
-                    'Game over. Return to menu.',
-                    parent=self)
-                self._popup_open = False
-                self.on_menu()
+            self._ticker += result['toasts']
+            if result['bankrupt']:
+                self._game_over()
                 return
+            if result['events']:
+                self._show_events_popup(result['events'])
+            if self.state.pending_dilemma:
+                self._show_dilemma()
+            if self.state.year > 2050 and not self.state.finished:
+                self._show_finale()
+            if not self.winfo_exists():
+                return
+            if self.state.year != self._autosaved_year:
+                self._autosaved_year = self.state.year
+                self._autosave()
 
-            # Victory
-            if self.state.year > 2050 and not self._popup_open:
-                self._speed_idx = 0
-                self._update_speed_btns()
-                self._popup_open = True
-                messagebox.showinfo('CONGRATULATIONS!',
-                    f'You have guided {self.state.airline_name} through aviation history!\n\n'
-                    f'Total passengers carried: {pax_str(self.state.total_pax)}\n'
-                    f'Net worth: {money_str(self.state.net_worth)}\n\n'
-                    f'🏆 Achievement: Master of the Skies',
-                    parent=self)
-                self._popup_open = False
-
-            # Update top bar every tick (date, cash, stats)
             self._update_topbar()
-
-            # Refresh map every 4 ticks ≈ 200ms (for moving flight dots)
-            self._map_tick += 1
-            if self._map_tick >= 4:
-                self._map_tick = 0
+            if self._active_tab == 'map':
                 self._refresh_map()
-
-            # Refresh the active panel every ~2s so data stays current.
-            # 2s gap is long enough not to disrupt treeview clicks/selections.
-            self._panel_tick = getattr(self, '_panel_tick', 0) + 1
-            if self._panel_tick >= 40:
+            # Refresh the active panel every ~1s so data stays current.
+            self._panel_tick += 1
+            if self._panel_tick >= 20:
                 self._panel_tick = 0
                 self._refresh_panel(self._active_tab)
-
-            # Status bar: live flight/cash info
-            n_flights = len(self.state.active_flights)
-            cash_col = GREEN if self.state.cash >= 0 else RED
-            self._set_status(
-                f'Flights airborne: {n_flights}  |  '
-                f'Pax carried: {pax_str(self.state.total_pax)}  |  '
-                f'Net worth: {money_str(self.state.net_worth)}',
-                TEXT2,
-            )
+        self._run_ticker()
+        # The guide looks again every game week, but never more than once a second.
+        if (self.state.guide and self.state.game_day - self._guide_day >= 7
+                and time.time() - self._guide_time > 1.0):
+            self._refresh_guide()
 
         self._loop_id = self.after(50, self._game_loop)
+
+    _TICKER_COLORS = {'warn': ORANGE, 'war': ORANGE, 'goal': GOLD, 'research': ACCENT2,
+                      'rival': TEXT, 'market': TEXT}
+
+    def _run_ticker(self):
+        """Show queued news one line at a time, then fall back to the status line."""
+        now = time.time()
+        if self._ticker and now > self._ticker_until:
+            # At high speed news outruns the reader: keep the latest few.
+            del self._ticker[:-4]
+            kind, text = self._ticker.pop(0)
+            self._set_status(text, self._TICKER_COLORS.get(kind, TEXT))
+            self._ticker_until = now + (4.0 if len(self._ticker) < 2 else 2.0)
+        elif now > self._ticker_until:
+            s = self.state
+            self._set_status(f'In service: {sum(1 for o in s.fleet if o.assigned_route)} of {len(s.fleet)} aircraft  |  '
+                             f'Pax carried: {pax_str(s.total_pax)}  |  '
+                             f'Net worth: {short_money(s.net_worth)}')
+
+    def _game_over(self):
+        self._set_speed(0)
+        self._popup_open = True
+        s = self.state
+        messagebox.showerror('RECEIVERSHIP',
+            f'The banks have taken the keys. {s.airline_name} flew from {s.start_year} to {s.year} '
+            f'and carried {pax_str(s.total_pax)} passengers.\n\nGame over.', parent=self)
+        self.on_menu()
+
+    def _show_finale(self):
+        s = self.state
+        s.finished = True
+        self._popup_open = True
+        rivals = [r for r in s.rivals if r.status == 'active']
+        rank = 1 + sum(1 for r in rivals if r.weekly_pax > s.weekly_pax)
+        messagebox.showinfo('2050',
+            f'You have guided {s.airline_name} through aviation history!\n\n'
+            f'Passengers carried: {pax_str(s.total_pax)}\n'
+            f'Net worth: {money_str(s.net_worth)}\n'
+            f'World rank: {rank} of {len(rivals) + 1}\n'
+            f'Goals reached: {len(s.milestones_done)} of {len(story.MILESTONES)}\n\n'
+            'You can keep flying for as long as you like.', parent=self)
+        self._popup_open = False
+
+    def _show_dilemma(self):
+        """Put a decision on the desk. Closing the window does not make it go away."""
+        d = story.DILEMMA_BY_ID.get(self.state.pending_dilemma)
+        if not d:
+            self.state.pending_dilemma = None
+            return
+        self._popup_open = True
+        unit = self.engine.dilemma_unit()
+        popup = tk.Toplevel(self)
+        popup.withdraw()
+        popup.title('A decision, please')
+        popup.configure(bg=BG2)
+        popup.transient(self.winfo_toplevel())
+        popup.protocol('WM_DELETE_WINDOW', lambda: None)
+        tk.Label(popup, text=d.title, fg=GOLD, bg=BG2, font=('Helvetica', 16, 'bold')).pack(pady=(18, 6))
+        tk.Label(popup, text=d.text, fg=TEXT, bg=BG2, font=F_BODY, wraplength=460,
+                 justify='left').pack(padx=24, pady=(0, 10))
+
+        def choose(i):
+            self.engine.resolve_dilemma(i)
+            popup.destroy()
+
+        for i, c in enumerate(d.choices):
+            FlatButton(popup, text=c.label, command=lambda i=i: choose(i), bg=ACCENT, fg=WHITE,
+                       font=('Helvetica', 11, 'bold'), padx=16, pady=7).pack(fill='x', padx=24, pady=(6, 0))
+            tk.Label(popup, text=story.outcome_text(c, unit), fg=TEXT2, bg=BG2, font=F_SMALL,
+                     wraplength=460).pack(padx=24, pady=(2, 4))
+        tk.Frame(popup, bg=BG2, height=12).pack()
+        show_dialog(popup, self)
+        self.wait_window(popup)
+        if self.winfo_exists():
+            self._popup_open = False
+            self.refresh_all()
 
     def _show_events_popup(self, events):
         self._popup_open = True
@@ -715,59 +925,64 @@ class GameScreen(tk.Frame):
         self._update_speed_btns()
 
         popup = tk.Toplevel(self)
+        popup.withdraw()
         popup.title('Breaking News')
         popup.configure(bg=BG2)
-        popup.geometry('520x300')
-        popup.transient(self)
+        popup.transient(self.winfo_toplevel())
 
         tk.Label(popup, text='📰  BREAKING NEWS', fg=GOLD, bg=BG2,
                  font=('Helvetica', 16, 'bold')).pack(pady=(20, 10))
         for ev in events:
-            tk.Label(popup, text=ev, fg=TEXT, bg=BG2,
-                     font=('Helvetica', 11), wraplength=460,
-                     justify='center').pack(pady=4)
+            tk.Label(popup, text=ev, fg=TEXT, bg=BG2, font=('Helvetica', 11), wraplength=460,
+                     justify='center').pack(padx=30, pady=4)
 
-        def on_continue():
+        FlatButton(popup, text='Continue', command=popup.destroy,
+                   bg=ACCENT, fg=WHITE, font=('Helvetica', 11, 'bold'),
+                   padx=20, pady=6).pack(pady=16)
+        popup.bind('<Return>', lambda e: popup.destroy())
+        popup.bind('<space>', lambda e: popup.destroy())
+        popup.bind('<<Cancel>>', lambda e: popup.destroy())
+        show_dialog(popup, self)
+        self.wait_window(popup)
+        # However the window was closed, the clock goes back to where it was.
+        if self.winfo_exists():
             self._speed_idx = prev_speed
             self._update_speed_btns()
             self._popup_open = False
-            popup.destroy()
-
-        tk.Button(popup, text='Continue', command=on_continue,
-                  bg=ACCENT, fg=WHITE, font=('Helvetica', 11, 'bold'),
-                  relief='flat', padx=20, pady=6, cursor='hand2').pack(pady=16)
-        popup.update_idletasks()
-        popup.grab_set()
-        self.wait_window(popup)
 
     # ── Refresh ───────────────────────────────────────────────────────────────
     def refresh_all(self):
+        self._refresh_guide()
         self._update_topbar()
         self._refresh_map()
         if self._active_tab != 'map':
             self._refresh_panel(self._active_tab)
 
-        active_routes = sum(1 for r in self.state.routes if r.aircraft_ids)
-        self._qstat_lbl.config(
-            text=f'Active routes: {active_routes}/{len(self.state.routes)}  |  '
-                 f'Fleet: {len(self.state.fleet)} aircraft  |  '
-                 f'In-flight: {len(self.state.active_flights)}')
-
     def destroy(self):
         if self._loop_id:
             self.after_cancel(self._loop_id)
+        for seq, func in self._bound:
+            self.winfo_toplevel().unbind(seq, func)
         super().destroy()
 
     # ── Save/Load ─────────────────────────────────────────────────────────────
     def _save(self):
         try:
-            import dataclasses
-            data = dataclasses.asdict(self.state)
-            with open(SAVE_FILE, 'w') as f:
-                json.dump(data, f, indent=2)
+            saves.save(self.state)
             self._set_status('Game saved.', GREEN)
-        except Exception as e:
+            self._ticker_until = time.time() + 3
+        except OSError as e:
             messagebox.showerror('Save Error', str(e), parent=self)
+
+    def _autosave(self):
+        try:
+            saves.save(self.state, saves.AUTOSAVE_FILE)
+        except OSError:
+            pass                                # a full disk should not stop the game
+
+    def _leave(self):
+        self._autosave()
+        self.on_menu()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -778,9 +993,10 @@ class App(tk.Tk):
         super().__init__()
         self.title(APP_TITLE)
         self.geometry('1400x860')
-        self.minsize(1100, 700)
+        self.minsize(1240, 700)
         self.configure(bg=BG)
         apply_theme(self)
+        self.protocol('WM_DELETE_WINDOW', self._quit)
 
         try:
             self.iconbitmap('')  # clear default icon
@@ -793,6 +1009,11 @@ class App(tk.Tk):
 
         self._show_menu()
 
+    def _quit(self):
+        if isinstance(self._current_screen, GameScreen):
+            self._current_screen._autosave()
+        self.quit()
+
     def _clear(self):
         if self._current_screen:
             self._current_screen.destroy()
@@ -803,7 +1024,7 @@ class App(tk.Tk):
         scr = MainMenuScreen(self,
                               on_new_game=self._show_setup,
                               on_load_game=self._load_game,
-                              on_quit=self.quit)
+                              on_quit=self._quit)
         scr.pack(fill='both', expand=True)
         self._current_screen = scr
 
@@ -813,8 +1034,8 @@ class App(tk.Tk):
         scr.pack(fill='both', expand=True)
         self._current_screen = scr
 
-    def _start_game(self, name: str, hub: str, year: int, difficulty: str):
-        self._state  = new_game(name, hub, year, difficulty)
+    def _start_game(self, name: str, hub: str, year: int, difficulty: str, guided: bool = False):
+        self._state  = new_game(name, hub, year, difficulty, guide=guided)
         self._engine = GameEngine(self._state)
         self._show_game()
 
@@ -825,94 +1046,40 @@ class App(tk.Tk):
         self._current_screen = scr
 
     def _load_game(self):
-        if not os.path.exists(SAVE_FILE):
+        found = saves.available()
+        if not found:
             messagebox.showinfo('No Save', 'No saved game found.', parent=self)
-            return
+        elif len(found) == 1:
+            self._load_file(found[0]['path'])
+        else:
+            self._pick_save(found)
+
+    def _pick_save(self, found):
+        dlg = tk.Toplevel(self)
+        dlg.withdraw()
+        dlg.title('Load Game')
+        dlg.configure(bg=BG2)
+        dlg.transient(self)
+        tk.Label(dlg, text='WHICH GAME?', fg=GOLD, bg=BG2, font=F_SUBHEAD).pack(padx=40, pady=(16, 8))
+        for info in found:
+            kind = 'Autosave' if info['path'] == saves.AUTOSAVE_FILE else 'Your save'
+            when = time.strftime('%d %b %H:%M', time.localtime(info['when']))
+            text = (f'{kind}, {when}\n{info["name"]} in {info["year"]}: '
+                    f'{info["fleet"]} aircraft, {short_money(info["cash"])}')
+            icon_btn(dlg, text, lambda p=info['path']: (dlg.destroy(), self._load_file(p)),
+                     color=ACCENT, justify='left').pack(fill='x', padx=20, pady=4)
+        icon_btn(dlg, 'Cancel', dlg.destroy, color='#3a3a3a').pack(fill='x', padx=20, pady=(4, 16))
+        dlg.bind('<<Cancel>>', lambda e: dlg.destroy())
+        show_dialog(dlg, self)
+
+    def _load_file(self, path):
         try:
-            with open(SAVE_FILE) as f:
-                data = json.load(f)
-
-            # Migrate from old quarter-based saves
-            data.pop('quarter', None)
-            data.setdefault('month', 1)
-            data.setdefault('day', 1)
-            data.setdefault('game_day', 0.0)
-            data.setdefault('_period_revenue', 0.0)
-            data.setdefault('_period_costs', 0.0)
-            # Migrate: research system
-            data.setdefault('completed_research', [])
-            data.setdefault('active_research', None)
-            data.setdefault('research_progress_days', 0.0)
-            data.setdefault('difficulty', 'normal')
-
-            # Migrate old saves: detect millions-based cash (< 10_000) → convert to dollars
-            old_format = data.get('cash', 0) < 10_000
-            if old_format:
-                data['cash'] = data['cash'] * 1_000_000
-                data['total_revenue'] = data.get('total_revenue', 0) * 1_000_000
-                data['total_costs'] = data.get('total_costs', 0) * 1_000_000
-                data['_period_revenue'] = data.get('_period_revenue', 0) * 1_000_000
-                data['_period_costs'] = data.get('_period_costs', 0) * 1_000_000
-
-            # Rebuild nested dataclasses
-            # Migrate fleet: add cabin_config if missing
-            for ac_data in data.get('fleet', []):
-                if 'cabin_config' not in ac_data:
-                    ac_info = get_aircraft(ac_data.get('ac_id', ''))
-                    pax = ac_info.passengers if ac_info else 100
-                    ac_data['cabin_config'] = {'economy': pax}
-            fleet = [OwnedAircraft(**o) for o in data.get('fleet', [])]
-            # Migrate routes
-            raw_routes = data.get('routes', [])
-            for r in raw_routes:
-                # Old format had origin/dest/distance_km; new format uses stops/leg_distances
-                if 'origin' in r and 'stops' not in r:
-                    origin = r.pop('origin')
-                    dest = r.pop('dest')
-                    dist = r.pop('distance_km', 0.0)
-                    r['stops'] = [origin, dest]
-                    r['leg_distances'] = [dist]
-                r.setdefault('last_revenue', 0.0)
-                # Migrate scalar demand_pool to list
-                dp = r.get('demand_pool', [])
-                if isinstance(dp, (int, float)):
-                    r['demand_pool'] = [float(dp)]
-                dpb = r.get('demand_pool_budget', [])
-                if isinstance(dpb, (int, float)):
-                    r['demand_pool_budget'] = [float(dpb)]
-            routes = [Route(**r) for r in raw_routes]
-
-            raw_flights = data.get('active_flights', [])
-            # Migrate old flights: revenue_m (millions) → revenue (dollars)
-            for f in raw_flights:
-                if 'revenue_m' in f:
-                    f['revenue'] = f.pop('revenue_m') * 1_000_000
-                f.setdefault('revenue', 0.0)
-                f.setdefault('leg_index', 0)
-            active_flights = [ActiveFlight(**f) for f in raw_flights]
-
-            history = []
-            for h in data.get('finance_history', []):
-                if 'quarter' in h:
-                    h['month'] = h.pop('quarter')
-                # Migrate millions → dollars for old saves
-                if old_format:
-                    for key in ('revenue', 'costs', 'profit', 'cash_end'):
-                        if key in h:
-                            h[key] = h[key] * 1_000_000
-                history.append(FinancialRecord(**h))
-
-            data['fleet'] = fleet
-            data['routes'] = routes
-            data['active_flights'] = active_flights
-            data['finance_history'] = history
-
-            self._state = GameState(**data)
-            self._engine = GameEngine(self._state)
-            self._show_game()
-        except Exception as e:
-            messagebox.showerror('Load Error',
-                f'Could not load save file:\n{e}', parent=self)
+            self._state = saves.load(path)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            messagebox.showerror('Load Error', f'Could not load save file:\n{e}', parent=self)
+            return
+        self._engine = GameEngine(self._state)
+        self._show_game()
 
 
 def main():

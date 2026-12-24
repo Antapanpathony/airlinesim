@@ -1,3 +1,8 @@
 __pycache__/
 *.py[cod]
 *.pyo
+
+# Saved games
+save.json
+autosave.json
+*.json.tmp

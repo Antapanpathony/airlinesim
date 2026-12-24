@@ -1,396 +1,279 @@
 """Interactive world map canvas widget"""
-import tkinter as tk
 import math
-from typing import Optional, Callable, List, Tuple
-from ui_theme import *
-from data import CITIES, CITY_DICT, City
+import tkinter as tk
+from typing import Callable, Dict, List, Optional, Tuple
 
-# Simplified continent outlines as (lat, lon) lists
-# Equirectangular projection: x=(lon+180)/360*W, y=(90-lat)/180*H
-CONTINENTS = {
-    'north_america': [
-        (71,-141),(70,-130),(60,-140),(58,-137),(54,-133),(50,-128),(47,-124),
-        (38,-122),(34,-120),(29,-115),(23,-110),(15,-92),(8,-77),(9,-79),
-        (15,-83),(16,-90),(21,-87),(25,-80),(35,-76),(41,-70),(45,-66),
-        (47,-53),(52,-56),(58,-56),(62,-64),(68,-65),(70,-60),(73,-83),
-        (73,-95),(70,-105),(72,-120),(72,-141),
-    ],
-    'south_america': [
-        (11,-73),(10,-62),(8,-60),(5,-52),(1,-50),(0,-50),(-5,-35),
-        (-10,-37),(-15,-39),(-22,-42),(-26,-48),(-33,-53),(-34,-58),
-        (-41,-62),(-50,-68),(-54,-68),(-55,-66),(-50,-75),(-45,-73),
-        (-40,-73),(-33,-71),(-20,-70),(-5,-81),(0,-80),(5,-77),(11,-73),
-    ],
-    'europe': [
-        (71,28),(70,18),(65,14),(58,5),(51,2),(44,-2),(36,-6),(36,0),
-        (37,6),(43,7),(44,8),(44,15),(41,12),(41,16),(43,28),(41,29),
-        (37,23),(36,30),(40,36),(47,40),(43,41),(42,45),(47,38),(52,38),
-        (55,37),(57,24),(60,22),(60,25),(65,25),(70,28),(71,28),
-    ],
-    'africa': [
-        (37,10),(36,3),(34,-5),(32,-9),(28,-13),(15,-17),(5,-15),(4,-8),
-        (4,2),(2,9),(5,1),(0,9),(-5,12),(-10,16),(-15,12),(-20,35),
-        (-26,34),(-34,18),(-34,26),(-26,33),(-20,44),(-12,44),(-5,40),
-        (5,42),(11,45),(12,51),(15,42),(22,37),(30,32),(37,40),(37,30),(37,10),
-    ],
-    'asia': [
-        (71,28),(71,60),(73,100),(73,140),(68,180),(60,162),(52,143),
-        (45,138),(43,131),(38,121),(24,118),(22,114),(10,104),(1,104),
-        (1,103),(3,98),(7,77),(8,77),(13,80),(22,68),(24,62),(27,56),
-        (23,57),(12,45),(10,43),(12,51),(15,50),(22,58),(37,55),(37,40),
-        (42,44),(47,40),(40,36),(42,45),(52,38),(55,37),(57,24),(60,22),
-        (65,25),(70,28),(71,28),
-    ],
-    'australia': [
-        (-14,126),(-12,136),(-12,136),(-11,136),(-12,142),(-18,148),
-        (-25,152),(-33,152),(-38,148),(-39,145),(-38,140),(-35,137),
-        (-33,134),(-32,115),(-22,113),(-14,126),
-    ],
-    'greenland': [
-        (76,-73),(71,-53),(60,-44),(61,-45),(66,-54),(68,-50),(73,-36),
-        (83,-36),(83,-60),(76,-73),
-    ],
-    'new_zealand': [
-        (-34,172),(-46,169),(-46,168),(-43,171),(-34,172),
-    ],
-    'japan': [
-        (33,130),(35,136),(37,137),(38,141),(40,140),(45,141),(45,142),
-        (43,144),(42,143),(35,136),(34,130),(33,130),
-    ],
-    'uk_ireland': [
-        (49,-6),(51,-1),(58,0),(60,-1),(58,-5),(51,-5),(51,-3),(50,-5),(49,-6),
-    ],
-    'iceland': [
-        (63,-24),(64,-14),(65,-13),(66,-14),(66,-18),(64,-24),(63,-24),
-    ],
-}
+import story
+from data import CITIES, CITY_DICT
+from ui_theme import *
+from world_outline import INLAND_WATER, LAND as LAND_RINGS
+
+RIVAL_LINES = 14            # busiest routes shown per rival
+ARC_STEPS = 40
+
+
+def _unit_vector(lat: float, lon: float) -> Tuple[float, float, float]:
+    p, l = math.radians(lat), math.radians(lon)
+    return math.cos(p) * math.cos(l), math.cos(p) * math.sin(l), math.sin(p)
+
+
+def great_circle(a: str, b: str, steps: int = ARC_STEPS) -> List[Tuple[float, float]]:
+    """(lon, lat) points along the shortest path between two airports."""
+    c1, c2 = CITY_DICT[a], CITY_DICT[b]
+    v1, v2 = _unit_vector(c1.lat, c1.lon), _unit_vector(c2.lat, c2.lon)
+    omega = math.acos(max(-1.0, min(1.0, sum(p * q for p, q in zip(v1, v2)))))
+    if omega < 1e-4:
+        return [(c1.lon, c1.lat), (c2.lon, c2.lat)]
+    s = math.sin(omega)
+    out = []
+    for i in range(steps + 1):
+        t = i / steps
+        k1, k2 = math.sin((1 - t) * omega) / s, math.sin(t * omega) / s
+        x, y, z = (k1 * p + k2 * q for p, q in zip(v1, v2))
+        out.append((math.degrees(math.atan2(y, x)), math.degrees(math.asin(max(-1.0, min(1.0, z))))))
+    return out
+
 
 class WorldMap(tk.Canvas):
-    """Zoomable, pannable world map with cities and routes."""
+    """Zoomable, pannable world map with cities, routes and aircraft in flight.
+
+    Drawn in three layers so that the 20-times-a-second part stays cheap:
+      base   coastlines and grid, redrawn only when the view moves
+      net    routes, rivals, cities and the goals card, when any of them change
+      flight aircraft, every frame
+    """
 
     def __init__(self, parent, game_state=None, on_city_click: Optional[Callable] = None, **kw):
         super().__init__(parent, bg=OCEAN, highlightthickness=0, **kw)
         self.game_state = game_state
         self.on_city_click = on_city_click
+        self.show_rivals = True
 
         self._drag_start = None
         self._pan_x = 0.0
         self._pan_y = 0.0
         self._zoom = 1.0
-        self._anim_offset = 0  # for animated routes
-
-        self._city_items = {}   # code -> canvas item id
-        self._route_items = {}  # rid -> list of item ids
         self._hover_city: Optional[str] = None
+        self._net_sig = None
+        self._arcs: Dict[Tuple[str, str], List[Tuple[float, float]]] = {}
 
-        self.bind('<Configure>', self._on_resize)
+        self.bind('<Configure>', lambda e: self.after_idle(self.redraw))
         self.bind('<ButtonPress-1>', self._on_press)
         self.bind('<B1-Motion>', self._on_drag)
         self.bind('<ButtonRelease-1>', self._on_release)
         self.bind('<MouseWheel>', self._on_scroll)
-        self.bind('<Button-4>', lambda e: self._zoom_at(e.x, e.y, 1.12))
-        self.bind('<Button-5>', lambda e: self._zoom_at(e.x, e.y, 0.88))
+        self.bind('<Button-4>', lambda e: self._zoom_at(e.x, e.y, 1.15))
+        self.bind('<Button-5>', lambda e: self._zoom_at(e.x, e.y, 1 / 1.15))
         self.bind('<Motion>', self._on_motion)
-
-        self._anim_id = None
-        self.after(100, self._start_anim)
+        self.bind('<Leave>', lambda e: self._set_hover(None))
 
     # ── coordinate transforms ─────────────────────────────────────────────────
 
-    def _ll_to_base(self, lat: float, lon: float) -> Tuple[float, float]:
-        """Lat/lon → base canvas coords (before pan/zoom)."""
-        w = self.winfo_width() or 1200
-        h = self.winfo_height() or 600
-        x = (lon + 180) / 360 * w
-        y = (90 - lat) / 180 * h
-        return x, y
-
-    def _apply_transform(self, bx: float, by: float) -> Tuple[float, float]:
-        w = self.winfo_width() or 1200
-        h = self.winfo_height() or 600
-        cx, cy = w/2, h/2
-        x = (bx - cx) * self._zoom + cx + self._pan_x
-        y = (by - cy) * self._zoom + cy + self._pan_y
-        return x, y
+    def _view(self) -> Tuple[float, float, float, float]:
+        """(kx, ox, ky, oy) so that x = lon*kx + ox and y = lat*ky + oy."""
+        w = max(self.winfo_width(), 200)
+        h = max(self.winfo_height(), 120)
+        z = self._zoom
+        kx, ky = w / 360 * z, -h / 180 * z
+        return kx, w / 2 + self._pan_x, ky, h / 2 + self._pan_y
 
     def _ll_to_canvas(self, lat: float, lon: float) -> Tuple[float, float]:
-        return self._apply_transform(*self._ll_to_base(lat, lon))
+        kx, ox, ky, oy = self._view()
+        return lon * kx + ox, lat * ky + oy
 
-    def _canvas_to_ll(self, cx_: float, cy_: float) -> Tuple[float, float]:
-        w = self.winfo_width() or 1200
-        h = self.winfo_height() or 600
-        cx, cy = w/2, h/2
-        bx = (cx_ - cx - self._pan_x) / self._zoom + cx
-        by = (cy_ - cy - self._pan_y) / self._zoom + cy
-        lon = bx / w * 360 - 180
-        lat = 90 - by / h * 180
-        return lat, lon
+    def _arc(self, a: str, b: str) -> List[Tuple[float, float]]:
+        arc = self._arcs.get((a, b))
+        if arc is None:
+            arc = self._arcs[(a, b)] = great_circle(a, b)
+        return arc
 
     # ── drawing ───────────────────────────────────────────────────────────────
 
     def redraw(self):
+        """Redraw everything (after a pan, zoom or resize)."""
         self.delete('all')
-        self._city_items.clear()
-        self._route_items.clear()
-        self._draw_ocean()
-        self._draw_continents()
-        self._draw_grid()
-        self._draw_routes()
-        self._draw_cities()
+        self._draw_base()
+        self._net_sig = None
+        self.refresh()
+
+    def refresh(self):
+        """Bring routes and aircraft up to date."""
+        sig = self._signature()
+        if sig != self._net_sig:
+            self._net_sig = sig
+            self.delete('net')
+            self._draw_rivals()
+            self._draw_routes()
+            self._draw_cities()
+            self._draw_goals()
+        self.delete('flight')
         self._draw_flights()
 
-    def _draw_ocean(self):
-        w = self.winfo_width() or 1200
-        h = self.winfo_height() or 600
-        self.create_rectangle(0, 0, w, h, fill=OCEAN, outline='')
-        # subtle gradient bands
-        for i in range(8):
-            y = i * h // 8
-            alpha = i / 8 * 0.3
-            shade = lerp_color(OCEAN, '#0a2540', alpha)
-            self.create_rectangle(0, y, w, y + h//8, fill=shade, outline='')
+    def _signature(self):
+        s = self.game_state
+        if not s:
+            return self._hover_city
+        # The month stands in for slow changes: profit colours, rivals, goals.
+        return (self._hover_city, self.show_rivals, s.year, s.month, len(s.milestones_done),
+                tuple((r.id, bool(r.aircraft_ids)) for r in s.routes))
 
-    def _draw_grid(self):
-        w = self.winfo_width() or 1200
-        h = self.winfo_height() or 600
-        # longitude lines every 30°
+    def _draw_base(self):
+        w, h = self.winfo_width(), self.winfo_height()
+        kx, ox, ky, oy = self._view()
         for lon in range(-180, 181, 30):
-            x1, y1 = self._ll_to_canvas(90, lon)
-            x2, y2 = self._ll_to_canvas(-90, lon)
-            self.create_line(x1, y1, x2, y2, fill='#0d2a45', width=1, dash=(2, 8))
-        # latitude lines every 30°
+            x = lon * kx + ox
+            self.create_line(x, 90 * ky + oy, x, -90 * ky + oy, fill='#0c2238')
         for lat in range(-60, 91, 30):
-            x1, y1 = self._ll_to_canvas(lat, -180)
-            x2, y2 = self._ll_to_canvas(lat, 180)
-            self.create_line(x1, y1, x2, y2, fill='#0d2a45', width=1, dash=(2, 8))
-        # Equator
-        x1, y1 = self._ll_to_canvas(0, -180)
-        x2, y2 = self._ll_to_canvas(0, 180)
-        self.create_line(x1, y1, x2, y2, fill='#153550', width=1)
+            y = lat * ky + oy
+            self.create_line(-180 * kx + ox, y, 180 * kx + ox, y,
+                             fill='#153550' if lat == 0 else '#0c2238')
+        for rings, fill, line in ((LAND_RINGS, LAND, LAND2), (INLAND_WATER, OCEAN, LAND2)):
+            for ring in rings:
+                pts = [v * ky + oy if i & 1 else v * kx + ox for i, v in enumerate(ring)]
+                xs, ys = pts[::2], pts[1::2]
+                if max(xs) < 0 or min(xs) > w or max(ys) < 0 or min(ys) > h:
+                    continue
+                self.create_polygon(pts, fill=fill, outline=line)
 
-    def _draw_continents(self):
-        for name, pts in CONTINENTS.items():
-            canvas_pts = []
-            for lat, lon in pts:
-                x, y = self._ll_to_canvas(lat, lon)
-                canvas_pts.extend([x, y])
-            if len(canvas_pts) >= 6:
-                self.create_polygon(canvas_pts, fill=LAND, outline=LAND2,
-                                    width=1, smooth=True)
+    def _draw_arc(self, a: str, b: str, **kw):
+        """Draw a great circle, split where it crosses the edge of the map."""
+        kx, ox, ky, oy = self._view()
+        runs: List[List[float]] = [[]]
+        last = None
+        for lon, lat in self._arc(a, b):
+            if last is not None and abs(lon - last) > 180:
+                runs.append([])
+            runs[-1] += [lon * kx + ox, lat * ky + oy]
+            last = lon
+        for run in runs:
+            if len(run) >= 4:
+                self.create_line(*run, tags='net', **kw)
 
-    def _great_circle_arc(self, lat1, lon1, lat2, lon2, steps=40) -> List[float]:
-        """Return canvas coords list for a great-circle arc."""
-        pts = []
-        for i in range(steps + 1):
-            t = i / steps
-            # Slerp in 3D
-            phi1, lam1 = math.radians(lat1), math.radians(lon1)
-            phi2, lam2 = math.radians(lat2), math.radians(lon2)
-            x1 = math.cos(phi1) * math.cos(lam1)
-            y1 = math.cos(phi1) * math.sin(lam1)
-            z1 = math.sin(phi1)
-            x2 = math.cos(phi2) * math.cos(lam2)
-            y2 = math.cos(phi2) * math.sin(lam2)
-            z2 = math.sin(phi2)
-            dot = min(1.0, max(-1.0, x1*x2 + y1*y2 + z1*z2))
-            omega = math.acos(dot)
-            if omega < 0.0001:
-                xi, yi, zi = x1, y1, z1
-            else:
-                s = math.sin(omega)
-                xi = (math.sin((1-t)*omega)*x1 + math.sin(t*omega)*x2) / s
-                yi = (math.sin((1-t)*omega)*y1 + math.sin(t*omega)*y2) / s
-                zi = (math.sin((1-t)*omega)*z1 + math.sin(t*omega)*z2) / s
-            lat_i = math.degrees(math.asin(max(-1.0, min(1.0, zi))))
-            lon_i = math.degrees(math.atan2(yi, xi))
-            cx_, cy_ = self._ll_to_canvas(lat_i, lon_i)
-            pts.extend([cx_, cy_])
-        return pts
-
-    def _arc_segments(self, pts: List[float]) -> List[List[float]]:
-        """Split a flat [x,y,...] arc into segments at antimeridian wrap-arounds.
-
-        When a great-circle arc crosses ±180° longitude the canvas x-coordinate
-        jumps from one edge of the map to the other.  Drawing a single
-        create_line across that gap produces the green/blue streak across the
-        whole screen.  We detect the jump and return separate sub-lists so each
-        segment can be drawn independently.
-        """
-        if len(pts) < 4:
-            return [pts] if len(pts) >= 4 else []
-        w = self.winfo_width() or 800
-        threshold = w * 0.35          # jump larger than 35 % of map width = wrap
-        segments: List[List[float]] = []
-        current: List[float] = [pts[0], pts[1]]
-        for i in range(2, len(pts), 2):
-            x, y = pts[i], pts[i + 1]
-            if abs(x - current[-2]) > threshold:
-                if len(current) >= 4:
-                    segments.append(current)
-                current = [x, y]
-            else:
-                current.extend([x, y])
-        if len(current) >= 4:
-            segments.append(current)
-        return segments
+    def _draw_rivals(self):
+        s = self.game_state
+        if not s or not self.show_rivals:
+            return
+        for r in s.rivals:
+            if r.status != 'active':
+                continue
+            busiest = sorted(r.pairs, key=lambda k: -r.pairs[k])[:RIVAL_LINES]
+            for key in busiest:
+                a, b = key.split('-')
+                self._draw_arc(a, b, fill=lerp_color(OCEAN, r.color, 0.38), width=1)
 
     def _draw_routes(self):
         if not self.game_state:
             return
         for route in self.game_state.routes:
-            active = bool(route.aircraft_ids)
-            color = ROUTE_A if active else ROUTE_C
-            width = 2 if active else 1
-            dash = None if active else (6, 4)
-            items = []
+            flown = bool(route.aircraft_ids)
+            stats = route.stats() if flown else None
+            if not flown:
+                color, width = ROUTE_C, 1
+            else:
+                color = RED if stats and stats['profit'] < 0 else ROUTE_A
+                width = 2 if len(route.aircraft_ids) < 5 else 3
+            kw = {'dash': (6, 4)} if not flown else {}
             for i in range(route.num_legs):
-                c1 = CITY_DICT.get(route.stops[i])
-                c2 = CITY_DICT.get(route.stops[i + 1])
-                if not c1 or not c2:
-                    continue
-                pts = self._great_circle_arc(c1.lat, c1.lon, c2.lat, c2.lon, steps=30)
-                if not pts or len(pts) < 4:
-                    continue
-                kw = dict(fill=color, width=width, smooth=True,
-                          joinstyle='round', capstyle='round')
-                if dash:
-                    kw['dash'] = dash
-                # Split at antimeridian to avoid a line streaking across the screen
-                for seg in self._arc_segments(pts):
-                    items.append(self.create_line(*seg, **kw))
-                # Arrow on the longest segment's midpoint
-                best = max(self._arc_segments(pts), key=len, default=[])
-                mid = len(best) // 2
-                if mid + 2 < len(best):
-                    mx, my = best[mid], best[mid+1]
-                    mx2, my2 = best[mid+2], best[mid+3]
-                    angle = math.atan2(my2 - my, mx2 - mx)
-                    sz = 7
-                    arrow_pts = [
-                        mx + sz*math.cos(angle), my + sz*math.sin(angle),
-                        mx + sz*math.cos(angle+2.5), my + sz*math.sin(angle+2.5),
-                        mx + sz*math.cos(angle-2.5), my + sz*math.sin(angle-2.5),
-                    ]
-                    items.append(self.create_polygon(arrow_pts, fill=color, outline=''))
-            self._route_items[route.id] = items
+                self._draw_arc(route.stops[i], route.stops[i + 1], fill=color, width=width, **kw)
 
     def _draw_cities(self):
-        hub = self.game_state.hub_code if self.game_state else None
-        # Collect cities used in routes for highlighting
-        route_cities = set()
-        if self.game_state:
-            for r in self.game_state.routes:
-                for stop in r.stops:
-                    route_cities.add(stop)
+        s = self.game_state
+        hub = s.hub_code if s else None
+        served = {c for r in s.routes for c in r.stops} if s else set()
+        rival_hubs = {r.hub: r for r in s.rivals if r.status == 'active'} if s and self.show_rivals else {}
+        placed: List[Tuple[float, float]] = []
 
-        for city in CITIES:
-            cx_, cy_ = self._ll_to_canvas(city.lat, city.lon)
-            is_hub = city.code == hub
-            is_route = city.code in route_cities
-            is_hover = city.code == self._hover_city
-
+        # Most important first, so that they win the space for labels.
+        def rank(c):
+            return (c.code != self._hover_city, c.code != hub, c.code not in served, c.hub_tier)
+        for city in sorted(CITIES, key=rank):
+            x, y = self._ll_to_canvas(city.lat, city.lon)
+            is_hub, is_hover = city.code == hub, city.code == self._hover_city
             if is_hub:
-                r = 7
-                fill = GOLD
-                outline = '#fff8e0'
-                ow = 2
-            elif is_route:
-                r = 5
-                fill = ACCENT2
-                outline = WHITE
-                ow = 1
+                r, fill, outline, ow = 7, GOLD, '#fff8e0', 2
+                self.create_oval(x - 12, y - 12, x + 12, y + 12, outline='#8a6420', width=2, tags='net')
+            elif city.code in served:
+                r, fill, outline, ow = 5, ACCENT2, WHITE, 1
+            elif city.code in rival_hubs:
+                r, fill, outline, ow = 4, rival_hubs[city.code].color, OCEAN, 1
             else:
-                r = 3
-                fill = TEXT2
-                outline = MUTED
-                ow = 1
-
+                r, fill, outline, ow = 3, TEXT2, MUTED, 1
             if is_hover:
-                r += 2
-                outline = WHITE
-                ow = 2
+                r, outline, ow = r + 2, WHITE, 2
+            self.create_oval(x - r, y - r, x + r, y + r, fill=fill, outline=outline,
+                             width=ow, tags='net')
+            big = self._zoom >= 2 or city.hub_tier == 1
+            if is_hub or is_hover or city.code in served or big:
+                crowded = any(abs(x - px) < 30 and abs(y - py) < 13 for px, py in placed)
+                if crowded and not (is_hub or is_hover):
+                    continue
+                placed.append((x, y))
+                color = GOLD if is_hub else (WHITE if is_hover or city.code in served else TEXT2)
+                text = f'{city.name} ({city.code})' if is_hover else city.code
+                self.create_text(x, y - r - 3, text=text, fill=color, anchor='s', tags='net',
+                                 font=('Helvetica', 9, 'bold' if is_hub or is_hover else 'normal'))
 
-            item = self.create_oval(cx_-r, cy_-r, cx_+r, cy_+r,
-                                     fill=fill, outline=outline, width=ow,
-                                     tags=('city', city.code))
-            self._city_items[city.code] = item
-
-            # Label for major cities or hovered/route cities
-            if is_hub or is_hover or (is_route and city.hub_tier <= 2):
-                font_size = 9 if city.hub_tier > 1 else 10
-                lbl_y = cy_ - r - 7
-                self.create_text(cx_, lbl_y, text=city.code,
-                                  fill=GOLD if is_hub else (WHITE if is_hover else TEXT2),
-                                  font=(_SANS, font_size, 'bold' if is_hub else 'normal'),
-                                  anchor='s', tags=('city_lbl', city.code))
-
-        # Hub glow ring
-        if hub and self.game_state and hub == self.game_state.hub_code:
-            city = CITY_DICT.get(hub)
-            if city:
-                cx_, cy_ = self._ll_to_canvas(city.lat, city.lon)
-                for ri, alpha in [(14, '#3a2800'), (11, '#5a3d00')]:
-                    self.create_oval(cx_-ri, cy_-ri, cx_+ri, cy_+ri,
-                                      fill='', outline=alpha, width=1)
-
-    def _interpolate_gc(self, lat1, lon1, lat2, lon2, t):
-        """Interpolate along a great-circle arc at fraction t (0=origin, 1=dest)."""
-        phi1, lam1 = math.radians(lat1), math.radians(lon1)
-        phi2, lam2 = math.radians(lat2), math.radians(lon2)
-        x1 = math.cos(phi1) * math.cos(lam1)
-        y1 = math.cos(phi1) * math.sin(lam1)
-        z1 = math.sin(phi1)
-        x2 = math.cos(phi2) * math.cos(lam2)
-        y2 = math.cos(phi2) * math.sin(lam2)
-        z2 = math.sin(phi2)
-        dot = min(1.0, max(-1.0, x1*x2 + y1*y2 + z1*z2))
-        omega = math.acos(dot)
-        if omega < 0.0001:
-            xi, yi, zi = x1, y1, z1
-        else:
-            s = math.sin(omega)
-            xi = (math.sin((1-t)*omega)*x1 + math.sin(t*omega)*x2) / s
-            yi = (math.sin((1-t)*omega)*y1 + math.sin(t*omega)*y2) / s
-            zi = (math.sin((1-t)*omega)*z1 + math.sin(t*omega)*z2) / s
-        lat_i = math.degrees(math.asin(max(-1.0, min(1.0, zi))))
-        lon_i = math.degrees(math.atan2(yi, xi))
-        return lat_i, lon_i
+    def _draw_goals(self):
+        """The next milestones, bottom left, so there is always something to aim for."""
+        s = self.game_state
+        h = self.winfo_height()
+        goals = story.next_milestones(s) if s else []
+        if not goals or h < 300:
+            return
+        height = 30 + 34 * len(goals)
+        x0, y0 = 12, h - height - 12
+        self.create_rectangle(x0, y0, x0 + 268, y0 + height, fill=BG2, outline=BORDER, tags='net')
+        self.create_text(x0 + 12, y0 + 9, text='NEXT GOALS', fill=GOLD, anchor='nw',
+                         font=('Helvetica', 9, 'bold'), tags='net')
+        for i, m in enumerate(goals):
+            y = y0 + 28 + i * 34
+            have, need = m.progress(s)
+            frac = max(0.0, min(1.0, have / need))
+            self.create_text(x0 + 12, y, text=m.hint, fill=TEXT, anchor='nw',
+                             font=('Helvetica', 9), tags='net')
+            self.create_rectangle(x0 + 12, y + 18, x0 + 200, y + 23, fill=BG, outline='', tags='net')
+            if frac > 0:
+                self.create_rectangle(x0 + 12, y + 18, x0 + 12 + 188 * frac, y + 23,
+                                      fill=GREEN, outline='', tags='net')
+            self.create_text(x0 + 256, y + 20, text='+' + short_money(story.reward_cash(m, s.year)),
+                             fill=GOLD, anchor='e', font=('Helvetica', 8), tags='net')
 
     def _draw_flights(self):
-        """Draw active in-flight aircraft as gold dots moving along their routes."""
-        if not self.game_state:
+        """Draw each aircraft along its route, pointing the way it is going."""
+        s = self.game_state
+        if not s:
             return
-        flights = getattr(self.game_state, 'active_flights', [])
-        for flight in flights:
-            route = self.game_state.get_route(flight.route_id)
+        kx, ox, ky, oy = self._view()
+        size = 7 if len(s.active_flights) < 120 else 5
+        for f in s.active_flights:
+            span = f.arrive_day - f.depart_day
+            if span <= 0 or s.game_day < f.depart_day:
+                continue                            # still boarding
+            route = s.get_route(f.route_id)
             if not route:
                 continue
-            leg_idx = getattr(flight, 'leg_index', 0)
-            from_code, to_code = route.leg_pair(leg_idx, flight.going)
-            c1 = CITY_DICT.get(from_code)
-            c2 = CITY_DICT.get(to_code)
-            if not c1 or not c2:
-                continue
-            total = flight.arrive_day - flight.depart_day
-            if total <= 0:
-                continue
-            progress = (self.game_state.game_day - flight.depart_day) / total
-            progress = max(0.0, min(1.0, progress))
-            lat, lon = self._interpolate_gc(c1.lat, c1.lon, c2.lat, c2.lon, progress)
-            cx_, cy_ = self._ll_to_canvas(lat, lon)
-            r = 4
-            self.create_oval(cx_-r, cy_-r, cx_+r, cy_+r,
-                             fill=GOLD, outline=WHITE, width=1,
-                             tags=('flight',))
+            a, b = route.leg_pair(f.leg_index, f.going)
+            arc = self._arc(a, b)
+            pos = min(1.0, (s.game_day - f.depart_day) / span) * (len(arc) - 1)
+            i = min(int(pos), len(arc) - 2)
+            (lon1, lat1), (lon2, lat2) = arc[i], arc[i + 1]
+            if abs(lon2 - lon1) > 180:              # crossing the date line
+                lon2 += 360 if lon2 < lon1 else -360
+            t = pos - i
+            x = (lon1 + (lon2 - lon1) * t) * kx + ox
+            y = (lat1 + (lat2 - lat1) * t) * ky + oy
+            dx, dy = (lon2 - lon1) * kx, (lat2 - lat1) * ky
+            d = math.hypot(dx, dy) or 1.0
+            c, n = dx / d * size, dy / d * size
+            shape = []
+            for px, py in _PLANE_SHAPE:
+                shape += [x + px * c - py * n, y + px * n + py * c]
+            self.create_polygon(shape, fill=GOLD, outline=BG, tags='flight')
 
     # ── interaction ───────────────────────────────────────────────────────────
 
-    def _on_resize(self, event):
-        self.after_idle(self.redraw)
-
     def _on_press(self, event):
         self._drag_start = (event.x, event.y, self._pan_x, self._pan_y)
-        self._click_pos = (event.x, event.y)
 
     def _on_drag(self, event):
         if self._drag_start:
@@ -401,74 +284,62 @@ class WorldMap(tk.Canvas):
 
     def _on_release(self, event):
         if self._drag_start:
-            sx, sy = self._drag_start[0], self._drag_start[1]
-            dist = math.hypot(event.x - sx, event.y - sy)
-            if dist < 5:
-                # It's a click, not a drag
-                self._handle_click(event.x, event.y)
+            sx, sy = self._drag_start[:2]
+            if math.hypot(event.x - sx, event.y - sy) < 5:      # a click, not a drag
+                city = self._city_near(event.x, event.y)
+                if city and self.on_city_click:
+                    self._drag_start = None
+                    self.on_city_click(city)
         self._drag_start = None
 
-    def _handle_click(self, ex, ey):
-        # Find nearest city within 15px
-        best_city = None
-        best_dist = 15
+    def _city_near(self, x: float, y: float):
+        best, best_dist = None, 15
         for city in CITIES:
-            cx_, cy_ = self._ll_to_canvas(city.lat, city.lon)
-            d = math.hypot(ex - cx_, ey - cy_)
+            cx, cy = self._ll_to_canvas(city.lat, city.lon)
+            d = math.hypot(x - cx, y - cy)
             if d < best_dist:
-                best_dist = d
-                best_city = city
-        if best_city and self.on_city_click:
-            self.on_city_click(best_city)
+                best, best_dist = city, d
+        return best
 
     def _on_motion(self, event):
-        # Hover detection
-        best_city = None
-        best_dist = 15
-        for city in CITIES:
-            cx_, cy_ = self._ll_to_canvas(city.lat, city.lon)
-            d = math.hypot(event.x - cx_, event.y - cy_)
-            if d < best_dist:
-                best_dist = d
-                best_city = city
-        new_hover = best_city.code if best_city else None
-        if new_hover != self._hover_city:
-            self._hover_city = new_hover
-            self.redraw()
-            if new_hover:
-                self.config(cursor='hand2')
-            else:
-                self.config(cursor='')
+        city = self._city_near(event.x, event.y)
+        self._set_hover(city.code if city else None)
+
+    def _set_hover(self, code: Optional[str]):
+        if code != self._hover_city:
+            self._hover_city = code
+            self.config(cursor='hand2' if code else '')
+            self.refresh()
 
     def _on_scroll(self, event):
-        factor = 1.12 if event.delta > 0 else 0.88
-        self._zoom_at(event.x, event.y, factor)
+        self._zoom_at(event.x, event.y, 1.15 if event.delta > 0 else 1 / 1.15)
 
     def _zoom_at(self, mx, my, factor):
-        w = self.winfo_width() or 1200
-        h = self.winfo_height() or 600
-        cx, cy = w/2, h/2
-        # Adjust pan so zoom is centered on mouse
+        """Zoom, keeping the point under the mouse where it is."""
+        new = max(1.0, min(10.0, self._zoom * factor))
+        factor = new / self._zoom
+        if factor == 1.0:
+            return
+        cx, cy = self.winfo_width() / 2, self.winfo_height() / 2
         self._pan_x = (self._pan_x - mx + cx) * factor + mx - cx
         self._pan_y = (self._pan_y - my + cy) * factor + my - cy
-        self._zoom = max(0.5, min(8.0, self._zoom * factor))
+        self._zoom = new
         self.redraw()
 
+    def zoom_centre(self, factor):
+        self._zoom_at(self.winfo_width() / 2, self.winfo_height() / 2, factor)
+
     def reset_view(self):
-        self._pan_x = 0
-        self._pan_y = 0
+        self._pan_x = self._pan_y = 0.0
         self._zoom = 1.0
         self.redraw()
 
-    # ── animation ─────────────────────────────────────────────────────────────
+    def toggle_rivals(self):
+        self.show_rivals = not self.show_rivals
+        self.refresh()
 
-    def _start_anim(self):
-        self.redraw()
-        self._anim_id = self.after(500, self._start_anim)
 
-    def destroy(self):
-        if self._anim_id:
-            self.after_cancel(self._anim_id)
-        super().destroy()
-
-_SANS = 'Helvetica'
+# Nose along +x; one unit is the drawing size.
+_PLANE_SHAPE = [(1.2, 0), (0.7, 0.2), (0.25, 0.2), (-0.35, 1.05), (-0.6, 1.05), (-0.25, 0.2),
+                (-0.8, 0.16), (-1.1, 0.5), (-1.25, 0.5), (-1.1, 0), (-1.25, -0.5), (-1.1, -0.5),
+                (-0.8, -0.16), (-0.25, -0.2), (-0.6, -1.05), (-0.35, -1.05), (0.25, -0.2), (0.7, -0.2)]
