@@ -10,6 +10,54 @@ from engine import (GameEngine, HISTORICAL_EVENTS, RESEARCH_PROJECTS, CABIN_MULT
                     production_end, resale_value)
 from ui_theme import *
 
+def confirm_send(parent, engine: GameEngine, route, serials) -> int:
+    """How many of these aircraft to send to `route`.
+
+    Asks only when the route is too thin for all of them; otherwise everyone goes.
+    """
+    crowd = engine.overfill(route.stops, serials)
+    if crowd is None:
+        return len(serials)
+    keep, loss = crowd
+    n, here = len(serials), len(route.aircraft_ids)
+    answer = [0]
+    dlg = tk.Toplevel(parent)
+    dlg.withdraw()
+    dlg.title('Too Many Aircraft')
+    dlg.configure(bg=BG2)
+    dlg.transient(parent.winfo_toplevel())
+    if here + keep == 0:
+        text = (f'{route.id} has too few passengers for even one of these aircraft. '
+                f'It would lose about {short_money(loss)} a month.')
+    else:
+        room = here + keep
+        now = '' if here == 0 else f' {here} {"is" if here == 1 else "are"} flying it now.'
+        text = (f'{route.id} has passengers for about {room} aircraft like this.{now} '
+                f'Sending {n} would cost you about '
+                f'{short_money(loss)} a month, because they would share the same passengers.')
+    tk.Label(dlg, text='⚠  That route is about to be overfilled', fg=ORANGE, bg=BG2,
+             font=F_SUBHEAD).pack(padx=24, pady=(16, 6))
+    tk.Label(dlg, text=text + '\n\nA route of its own usually earns an aircraft more.', fg=TEXT, bg=BG2,
+             font=F_BODY, wraplength=430, justify='left').pack(padx=24, pady=(0, 10))
+
+    def pick(k):
+        answer[0] = k
+        dlg.destroy()
+
+    row = tk.Frame(dlg, bg=BG2)
+    row.pack(pady=(0, 16))
+    if keep:
+        icon_btn(row, f'Send Only {keep}', lambda: pick(keep), color=GREEN, font=F_SMALL).pack(side='left', padx=4)
+    icon_btn(row, 'Send Anyway' if n == 1 else f'Send All {n}', lambda: pick(n),
+             color='#5a1a1a', font=F_SMALL).pack(side='left', padx=4)
+    icon_btn(row, 'Keep Parked' if n == 1 else 'Cancel', dlg.destroy, color='#3a3a3a',
+             font=F_SMALL).pack(side='left', padx=4)
+    dlg.bind('<<Cancel>>', lambda e: dlg.destroy())
+    show_dialog(dlg, parent)
+    dlg.wait_window()
+    return answer[0]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # FLEET PANEL
 # ─────────────────────────────────────────────────────────────────────────────
@@ -285,8 +333,8 @@ class FleetPanel(tk.Frame):
         ac = self._selected_ac
         if not ac:
             return
-        # Skip confirmation dialog on Easy and Normal difficulty
-        if self.state.difficulty not in ('easy', 'normal'):
+        # Skip confirmation dialog up to Normal difficulty
+        if self.state.difficulty not in ('relaxed', 'easy', 'normal'):
             cost = list_price(ac, self.state.year) * count
             if not messagebox.askyesno('Confirm Purchase',
                     f'Purchase {count} × {ac.name}?\n\n'
@@ -403,8 +451,9 @@ class FleetPanel(tk.Frame):
             sel = lb.curselection()
             dlg.destroy()
             if sel:
-                rid = options[sel[0]][1].id
-                for n in serials:
+                route = options[sel[0]][1]
+                rid = route.id
+                for n in serials[:confirm_send(self, self.engine, route, serials)]:
                     ok, msg = self.engine.assign_aircraft(n, rid)
                     if not ok:
                         messagebox.showerror('Cannot Assign', msg, parent=self)
@@ -831,7 +880,8 @@ class RoutesPanel(tk.Frame):
         best = max(parked, key=lambda o: self.engine.forecast(
             route.stops, now + [(get_aircraft(o.ac_id), o.cabin_config, o.is_budget)],
             route.price_level)['profit'])
-        self.engine.assign_aircraft(best.serial, route.id)
+        if confirm_send(self, self.engine, route, [best.serial]):
+            self.engine.assign_aircraft(best.serial, route.id)
         self._changed()
 
     def _toggle_auto_price(self):

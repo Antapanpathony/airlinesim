@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import guide
 import rivals as rv
 import saves
 import story
@@ -200,6 +201,70 @@ class World(unittest.TestCase):
             self.assertIn(c.code, CITY_REGION)
             for year in (1950, 1975, 2000, 2025, 2040):
                 self.assertGreaterEqual(starting_position(c.code, year, 'normal')[2], 3, (c.code, year))
+
+
+class Gentler(unittest.TestCase):
+    def test_overfilling_is_spotted_before_it_happens(self):
+        s, e = fly(year=1950, hub='SIN', dest='HKG', difficulty='easy')
+        s.cash = 1e9
+        self.assertIsNone(e.overfill(['SIN', 'NRT'], [1]))
+        e.buy_aircraft(get_aircraft('constellation'), 8)
+        serials = [o.serial for o in s.fleet[1:]]
+        keep, loss = e.overfill(['SIN', 'HKG'], serials)
+        self.assertLess(keep, 8)
+        self.assertGreater(loss, 0)
+        for n in serials[:keep]:
+            e.assign_aircraft(n, 'SIN-HKG')
+        self.assertEqual(e.overfill(['SIN', 'HKG'], serials[keep:keep + 1])[0], 0)
+        # Aircraft already on the route are not counted twice
+        self.assertIsNone(e.overfill(['SIN', 'HKG'], serials[:keep]))
+
+    def test_relaxed_never_goes_bankrupt(self):
+        s, e = fly(dest=None, difficulty='relaxed')
+        s.cash = -1e9
+        for _ in range(RECEIVERSHIP_DAYS + 5):
+            self.assertFalse(e.tick(24)['bankrupt'])
+        self.assertGreater(s.cash, 0)
+        self.assertEqual(len(s.fleet), 1)
+
+    def test_relaxed_crises_are_milder(self):
+        low = {}
+        for difficulty in ('relaxed', 'normal'):
+            s, e = fly(year=2019, difficulty=difficulty)
+            run(e, 400, 48)
+            low[difficulty] = e.climate.world_demand
+        self.assertGreater(low['relaxed'], 0.5)
+        self.assertLess(low['normal'], 0.2)
+
+    def test_following_the_guide_works(self):
+        for year, hub, difficulty in ((1914, 'JFK', 'normal'), (1950, 'SIN', 'easy'), (2019, 'LHR', 'normal')):
+            random.seed(4)
+            s = new_game('T', hub, year, difficulty, guide=True)
+            e = GameEngine(s)
+            start, seen = s.net_worth, []
+            for _ in range(54):
+                for _ in range(3):
+                    step = guide.next_step(e, speed=3)
+                    seen.append(step.id)
+                    if not step.act:
+                        break
+                    ok, msg = step.act()
+                    self.assertTrue(ok, (step.id, msg))
+                self.assertFalse(e.tick(168)['bankrupt'])
+                self.assertGreaterEqual(s.cash, 0, (year, s.date_str()))
+                if s.pending_dilemma:
+                    e.resolve_dilemma(1)
+            self.assertEqual(seen[0], 'first_flight')
+            self.assertIn('graduate', seen)
+            self.assertGreater(s.net_worth, start)
+
+    def test_guide_helps_an_airline_in_trouble(self):
+        s, e = fly()
+        s.cash = -1000.0
+        step = guide.next_step(e, speed=3)
+        self.assertEqual(step.id, 'borrow')
+        step.act()
+        self.assertGreater(s.cash, 0)
 
 
 class Saves(unittest.TestCase):

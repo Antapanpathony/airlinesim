@@ -1,7 +1,7 @@
 """Game engine / state for Airline Empire"""
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Dict, Optional, Tuple
 
 import economy
@@ -171,8 +171,8 @@ RECEIVERSHIP_DAYS = 180       # this long in the red and the banks take the keys
 OVERHAUL_AT = 0.45            # auto-maintenance sends aircraft in at this condition
 BUDGET_FARE, BUDGET_DEMAND, BUDGET_CREW = 0.65, 3.0, 0.80
 ELITE_SHARE = 0.20            # how much of a route's demand will pay to go supersonic
-_LOAN_RATE = {'easy': 0.05, 'normal': 0.08, 'hard': 0.10, 'tycoon': 0.12}
-_REVENUE_SCALE = {'easy': 1.08, 'normal': 1.0, 'hard': 0.94, 'tycoon': 0.88}
+_LOAN_RATE = {'relaxed': 0.04, 'easy': 0.05, 'normal': 0.08, 'hard': 0.10, 'tycoon': 0.12}
+_REVENUE_SCALE = {'relaxed': 1.12, 'easy': 1.08, 'normal': 1.0, 'hard': 0.94, 'tycoon': 0.88}
 _FEE_BY_TIER = {1: 6.0, 2: 4.0, 3: 2.5}   # airport charge per passenger, 2000 money
 
 
@@ -285,7 +285,7 @@ class FinancialRecord:
 class GameState:
     airline_name: str = 'My Airline'
     hub_code: str = 'JFK'
-    difficulty: str = 'normal'   # easy / normal / hard / tycoon
+    difficulty: str = 'normal'   # relaxed / easy / normal / hard / tycoon
     start_year: int = 1950
     year: int = 1950
     month: int = 1           # 1-12
@@ -329,6 +329,7 @@ class GameState:
     pending_dilemma: Optional[str] = None
     next_dilemma_day: float = 300.0
     dilemma_days: Dict[str, float] = field(default_factory=dict)
+    guide: str = ''                         # '' off, 'year' first year only, 'always'
     finished: bool = False                  # the 2050 finale has been shown
 
     def __post_init__(self):
@@ -880,13 +881,13 @@ class GameEngine:
         return {'revenue': revenue * 30, 'cost': cost * 30, 'profit': (revenue - cost) * 30,
                 'pax': pax * 30, 'load': pax / seats if seats else 0.0}
 
+    @staticmethod
+    def _as_plane(o: OwnedAircraft) -> Tuple[Aircraft, Dict[str, int], bool]:
+        return get_aircraft(o.ac_id), o.cabin_config, o.is_budget
+
     def route_planes(self, route: Route) -> List[Tuple[Aircraft, Dict[str, int], bool]]:
-        out = []
-        for n in route.aircraft_ids:
-            o = self.state.get_owned(n)
-            if o:
-                out.append((get_aircraft(o.ac_id), o.cabin_config, o.is_budget))
-        return out
+        found = (self.state.get_owned(n) for n in route.aircraft_ids)
+        return [self._as_plane(o) for o in found if o]
 
     def best_price_level(self, stops: List[str], planes) -> float:
         """The fare level that earns most with these aircraft."""
@@ -929,6 +930,28 @@ class GameEngine:
         else:
             results.sort(key=lambda x: -x['daily_demand'])
         return results
+
+    def overfill(self, stops: List[str], serials: List[int]) -> Optional[Tuple[int, float]]:
+        """Would sending these aircraft crowd the route?
+
+        Returns (how many of them are worth sending, monthly loss from sending the
+        rest too), or None if every one of them earns its keep.
+        """
+        s = self.state
+        route = s.get_route('-'.join(stops))
+        here = set(route.aircraft_ids) if route else set()
+        new = [self._as_plane(s.get_owned(n)) for n in serials if n not in here]
+        planes = self.route_planes(route) if route else []
+        level = route.price_level if route else 1.0
+        profits = [self.forecast(stops, planes, level)['profit'] if planes else 0.0]
+        for plane in new:
+            planes = planes + [plane]
+            profits.append(self.forecast(stops, planes, level)['profit'])
+        keep = max(range(len(profits)), key=lambda i: profits[i])
+        loss = profits[keep] - profits[-1]
+        if not new or keep == len(new) or loss < 0.02 * self.monthly_cost(new[-1][0]):
+            return None
+        return keep, loss
 
     # ── Rivals ────────────────────────────────────────────────────────────────
 
@@ -1105,7 +1128,7 @@ class GameEngine:
             'events': self._alerts,
             'toasts': self._toasts,
             'dilemma': s.pending_dilemma,
-            'bankrupt': s.days_in_red >= RECEIVERSHIP_DAYS,
+            'bankrupt': s.days_in_red >= RECEIVERSHIP_DAYS and s.difficulty != 'relaxed',
             'cash': s.cash,
         }
 
@@ -1201,10 +1224,17 @@ class GameEngine:
             s.days_in_red = 0.0
             return
         if s.days_in_red == 0:
+            ending = ('the state steps in and clears the overdraft' if s.difficulty == 'relaxed'
+                      else 'the banks take over')
             self._alerts.append(
                 f'{s.airline_name} is out of cash. You have {RECEIVERSHIP_DAYS} days to get back '
-                f'above zero before the banks take over. Sell or park aircraft, or borrow in Finance.')
+                f'above zero before {ending}. Sell or park aircraft, or borrow in Finance.')
         s.days_in_red += days
+        if s.difficulty == 'relaxed' and s.days_in_red >= RECEIVERSHIP_DAYS:
+            s.cash = economy.workhorse(s.year).cost_m * 1e6
+            s.days_in_red = 0.0
+            self._toast('goal', f'The state bails out {s.airline_name}: the overdraft is gone and '
+                                f'you have ${int(s.cash):,} to start again.')
 
     def _month_end(self, year: int, month: int):
         s = self.state
@@ -1268,7 +1298,7 @@ class GameEngine:
 
     def _new_year(self):
         s = self.state
-        for ev in HISTORICAL_EVENTS:
+        for ev in history(s.difficulty):
             if ev.year == s.year and ev.year not in s._triggered_events:
                 s._triggered_events.append(ev.year)
                 s.shocks.append(event_shock(ev, s.game_day))
@@ -1277,6 +1307,15 @@ class GameEngine:
         fresh = [a.name for a in AIRCRAFT_DB if a.year == s.year]
         if fresh:
             self._toast('market', f'New on the market: {", ".join(fresh)}.')
+
+
+def history(difficulty: str) -> List:
+    """The historical events, with the bad news halved on Relaxed."""
+    if difficulty != 'relaxed':
+        return HISTORICAL_EVENTS
+    return [replace(ev, demand=ev.demand if ev.demand > 1 else (1 + ev.demand) / 2,
+                    fuel=ev.fuel if ev.fuel < 1 else (1 + ev.fuel) / 2)
+            for ev in HISTORICAL_EVENTS]
 
 
 def event_shock(ev, day: float) -> Dict:
@@ -1300,7 +1339,7 @@ def describe_event(ev) -> str:
 
 # ── Starting a game ───────────────────────────────────────────────────────────
 
-_START_CASH = {'easy': 6.0, 'normal': 2.8, 'hard': 1.5, 'tycoon': 1.1}
+_START_CASH = {'relaxed': 8.0, 'easy': 6.0, 'normal': 2.8, 'hard': 1.5, 'tycoon': 1.1}
 
 _STARTERS = [
     (1920, 'benoist'), (1935, 'ford5at'), (1950, 'dc3'), (1960, 'dc6'), (1970, 'b707'),
@@ -1342,7 +1381,8 @@ def opening_outlook(hub: str, year: int, difficulty: str) -> Optional[Dict]:
     return guide[0] if guide[0]['profit'] is not None else None
 
 
-def new_game(name: str, hub: str, start_year: int, difficulty: str) -> GameState:
+def new_game(name: str, hub: str, start_year: int, difficulty: str,
+             guide: bool = False) -> GameState:
     # Starting cash is a multiple of the starter aircraft's price, so 1903 pioneers
     # start small and 2000s operators get the capital their era demands.
     ac, cash, _ = starting_position(hub, start_year, difficulty)
@@ -1354,10 +1394,11 @@ def new_game(name: str, hub: str, start_year: int, difficulty: str) -> GameState
         year=start_year,
         cash=cash,
         reputation=45.0,
+        guide='year' if guide else '',
         rivals=rv.make_roster(hub, start_year, difficulty),
     )
     # History already under way on day one (start in 1941 and there is a war on).
-    for ev in HISTORICAL_EVENTS:
+    for ev in history(difficulty):
         started = (ev.year - start_year) * 365.25
         if ev.year <= start_year:
             s._triggered_events.append(ev.year)

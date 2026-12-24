@@ -61,7 +61,7 @@ _CHALLENGERS = [
     ('Penny Wings', '#ffca3a', 0.70, 0.30), ('Northern Star', '#8ecae6', 1.02, 0.60),
 ]
 
-_AGGRESSION = {'easy': 0.65, 'normal': 1.0, 'hard': 1.25, 'tycoon': 1.5}
+_AGGRESSION = {'relaxed': 0.4, 'easy': 0.65, 'normal': 1.0, 'hard': 1.25, 'tycoon': 1.5}
 
 
 def make_roster(player_hub: str, start_year: int, difficulty: str) -> List[Rival]:
@@ -130,9 +130,11 @@ def _place(r: Rival, year: int, player_pairs: Dict[str, float]):
     best, best_score = None, 0.0
     reach = _reach_km(year)
     era = economy.era_demand(year)
-    spokes = {r.hub}
+    spokes = [r.hub]
     if len(r.pairs) >= 6:                       # mature carriers open a second base
-        spokes.add(max(r.pairs, key=r.pairs.get).replace(r.hub, '').strip('-')[:3] or r.hub)
+        second = max(r.pairs, key=r.pairs.get).replace(r.hub, '').strip('-')[:3]
+        if second != r.hub:
+            spokes.append(second)
     for base in spokes:
         for c in CITIES:
             if c.code == base:
@@ -271,7 +273,7 @@ def monthly_turn(rivals: List[Rival], *, year: int, game_day: float, difficulty:
             bought += 1
             before = set(r.pairs)
             _place(r, year, player_share)
-            for key in set(r.pairs) - before:
+            for key in sorted(set(r.pairs) - before):
                 if key in player_share:
                     news.append(('rival', f'{r.name} starts flying {key}, one of your routes.'))
         r.cash = min(r.cash, plane_cost * 40)

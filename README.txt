@@ -28,6 +28,10 @@ HOW TO PLAY
    • Purchase aircraft available in your starting year
    • Assign aircraft to routes; sell old jets for upgrade cash
 
+   New to it? Pick Relaxed, keep the guide ticked and follow the green
+   button. Give each aircraft its own route: two on one route share
+   the same passengers.
+
 3. MAP — click a city to see its best routes and open one
    ROUTES TAB — how full each route is, what it earns, ticket prices
    • Passengers compare your fares with the going rate and your rivals

@@ -15,13 +15,14 @@ from tkinter import messagebox, ttk
 # Ensure local modules are importable
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import guide
 import saves
 import story
 from data import CITIES, CITY_DICT, get_aircraft
 from engine import GameEngine, GameState, new_game, opening_outlook, starting_position
 from map_widget import WorldMap
 from panels import (EventsPanel, FinancePanel, FleetPanel, ResearchPanel, RivalsPanel,
-                    RoutesPanel)
+                    RoutesPanel, confirm_send)
 from ui_theme import *
 
 APP_TITLE = 'Airline Empire  ·  1900 – 2050'
@@ -211,9 +212,13 @@ class SetupScreen(tk.Frame):
         diff_frame = lambda p: self._make_diff_frame(p)
         row('Difficulty:', diff_frame, 3)
 
+        self._guide_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(center, text='Guide me through the first year', variable=self._guide_var,
+                       bg=BG2, fg=TEXT, selectcolor=BG3, activebackground=BG2, activeforeground=WHITE,
+                       font=('Helvetica', 11), highlightthickness=0, cursor='hand2').pack(pady=(8, 0))
         self._brief_lbl = tk.Label(center, text='', fg=TEXT, bg=BG2, font=('Helvetica', 10),
-                                   justify='center', height=4, wraplength=460)
-        self._brief_lbl.pack(pady=(10, 0))
+                                   justify='center', height=5, wraplength=500)
+        self._brief_lbl.pack(pady=(8, 0))
         for var in (self._year_var, self._hub_var, self._diff_var):
             var.trace_add('write', self._update_brief)
 
@@ -243,11 +248,12 @@ class SetupScreen(tk.Frame):
 
     def _make_diff_frame(self, parent):
         f = tk.Frame(parent, bg=BG2)
-        diffs = [('easy', 'Easy', GREEN), ('normal', 'Normal', ACCENT2),
+        diffs = [('relaxed', 'Relaxed', GOLD), ('easy', 'Easy', GREEN), ('normal', 'Normal', ACCENT2),
                  ('hard', 'Hard', ORANGE), ('tycoon', 'Tycoon', RED)]
         for val, label, color in diffs:
             btn = tk.Radiobutton(f, text=label, variable=self._diff_var, value=val,
                                   bg=BG2, fg=color, activebackground=BG2,
+                                  activeforeground=color,
                                   selectcolor=BG3, font=('Helvetica',10,'bold'),
                                   indicatoron=True, cursor='hand2')
             btn.pack(side='left', padx=6)
@@ -255,6 +261,14 @@ class SetupScreen(tk.Frame):
 
     def _hub_code(self):
         return self._hub_var.get()[:3]
+
+    _DIFF_NOTES = {
+        'relaxed': 'Relaxed: small rivals, milder crises, and you cannot go bankrupt.',
+        'easy': 'Easy: smaller rivals, cheap loans and plenty of cash.',
+        'normal': 'Normal: rivals at full size. Six months in the red ends the game.',
+        'hard': 'Hard: bigger rivals, thinner margins, dearer loans.',
+        'tycoon': 'Tycoon: one aircraft, pocket money and no mercy.',
+    }
 
     def _update_brief(self, *_):
         """Say what this start really gives you before you commit to it."""
@@ -273,7 +287,7 @@ class SetupScreen(tk.Frame):
                    if good else 'Too few people fly from here yet for any route to pay. Brave.')
             self._brief_lbl.config(fg=TEXT if good else ORANGE, text=(
                 f'You start with one {ac.name}, {money_str(cash)} in cash '
-                f'and {reach} {"city" if reach == 1 else "cities"} in range of {hub}.\n{tip}'))
+                f'and {reach} {"city" if reach == 1 else "cities"} in range of {hub}.\n{tip}\n{self._DIFF_NOTES[self._diff_var.get()]}'))
         self._start_btn.config(state='normal' if reach else 'disabled')
 
     def _on_start_click(self):
@@ -281,7 +295,8 @@ class SetupScreen(tk.Frame):
         if not name:
             messagebox.showwarning('Missing Name', 'Please enter an airline name.', parent=self)
             return
-        self.on_start(name, self._hub_code(), self._year_var.get(), self._diff_var.get())
+        self.on_start(name, self._hub_code(), self._year_var.get(), self._diff_var.get(),
+                      self._guide_var.get())
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -301,7 +316,9 @@ class GameScreen(tk.Frame):
         self.engine = engine
         self.on_menu = on_menu
         self._active_tab = 'map'
-        self._speed_idx = 1          # default 1×
+        # A guided game starts paused, so there is time to read the first step.
+        fresh = state.guide and state.game_day == 0
+        self._speed_idx = 0 if fresh else 1
         self._last_tick = time.time()
         self._loop_id   = None
         self._popup_open = False
@@ -309,6 +326,9 @@ class GameScreen(tk.Frame):
         self._panel_tick = 0
         self._ticker = []            # (kind, text) waiting for their turn on screen
         self._ticker_until = 0.0
+        self._step = None            # what the guide suggests now
+        self._guide_day = -1e9       # game day and clock time of its last look
+        self._guide_time = 0.0
         self._autosaved_year = state.year
         self._build()
         self.refresh_all()
@@ -338,9 +358,12 @@ class GameScreen(tk.Frame):
         self._sidebar.pack_propagate(False)
         self._build_sidebar()
 
-        # Content area
-        self._content = tk.Frame(main, bg=BG2)
-        self._content.pack(side='left', fill='both', expand=True)
+        # Content area, with room for the guide above it
+        right = tk.Frame(main, bg=BG2)
+        right.pack(side='left', fill='both', expand=True)
+        self._build_guide(right)
+        self._content = tk.Frame(right, bg=BG2)
+        self._content.pack(side='top', fill='both', expand=True)
 
         self._panels = {}
         self._build_panels()
@@ -389,6 +412,9 @@ class GameScreen(tk.Frame):
         # Right: buttons
         right = tk.Frame(tb, bg=BG2)
         right.pack(side='right', padx=10, pady=8)
+        self._guide_btn = FlatButton(right, text='💡 Guide', command=self._toggle_guide,
+                                     bg=BG3, fg=TEXT2, font=('Helvetica', 9), padx=8, pady=4)
+        self._guide_btn.pack(side='left', padx=2)
         FlatButton(right, text='💾 Save', command=self._save,
                   bg=BG3, fg=TEXT2, font=('Helvetica',9), relief='flat',
                   cursor='hand2', padx=8, pady=4).pack(side='left', padx=2)
@@ -617,6 +643,10 @@ class GameScreen(tk.Frame):
                 if plane is None:
                     text = '⚠ The route is open, but none of these aircraft are parked. Buy one in Fleet.'
                 else:
+                    if confirm_send(popup, eng, route, [plane.serial]) == 0:
+                        self.refresh_all()
+                        fill()
+                        return
                     ok, msg = eng.assign_aircraft(plane.serial, route.id)
                     text = (f'✅ {plane.name} now flies {city.name} to {CITY_DICT[dest].name}'
                             if ok else f'⚠ {msg}')
@@ -665,12 +695,70 @@ class GameScreen(tk.Frame):
     def _set_status(self, msg: str, color=TEXT2):
         self._status_lbl.config(text=msg, fg=color)
 
+    # ── Guide ─────────────────────────────────────────────────────────────────
+    def _build_guide(self, parent):
+        self._guide_bar = tk.Frame(parent, bg=BG3, height=74, highlightthickness=1,
+                                   highlightbackground=GOLD)
+        self._guide_bar.pack_propagate(False)       # a fixed height, so the map never jumps
+        hide = FlatButton(self._guide_bar, text='Turn Off', command=self._toggle_guide,
+                          bg=BG3, fg=TEXT2, font=F_SMALL, padx=8, pady=5)
+        hide.pack(side='right', padx=(0, 10))
+        self._guide_do = FlatButton(self._guide_bar, text='', command=self._do_step, bg=GREEN,
+                                    fg=WHITE, font=('Helvetica', 11, 'bold'), padx=16, pady=8)
+        words = tk.Frame(self._guide_bar, bg=BG3)
+        words.pack(side='left', fill='both', expand=True, padx=14, pady=7)
+        self._guide_title = tk.Label(words, fg=GOLD, bg=BG3, font=('Helvetica', 11, 'bold'), anchor='w')
+        self._guide_title.pack(fill='x')
+        self._guide_text = tk.Label(words, fg=TEXT, bg=BG3, font=('Helvetica', 10), anchor='nw',
+                                    justify='left')
+        self._guide_text.pack(fill='both', expand=True)
+        self._guide_text.bind('<Configure>', lambda e: self._guide_text.config(wraplength=max(200, e.width - 6)))
+
+    def _toggle_guide(self):
+        s = self.state
+        young = s.game_day < guide.FIRST_YEAR_DAYS
+        s.guide = '' if s.guide else ('year' if young else 'always')
+        self._refresh_guide()
+
+    def _refresh_guide(self):
+        """Look at the airline again and show the step that helps most now."""
+        on = bool(self.state.guide)
+        self._guide_btn.config(fg=GOLD if on else TEXT2)
+        self._guide_day, self._guide_time = self.state.game_day, time.time()
+        if not on:
+            self._step = None
+            self._guide_bar.pack_forget()
+            return
+        step = self._step = guide.next_step(self.engine, self._speed_idx)
+        self._guide_title.config(text=f'💡  {step.title}')
+        self._guide_text.config(text=step.text)
+        if step.button:
+            self._guide_do.config(text=step.button)
+            self._guide_do.pack(side='right', padx=10)
+        else:
+            self._guide_do.pack_forget()
+        if not self._guide_bar.winfo_manager():
+            self._guide_bar.pack(side='top', fill='x', padx=8, pady=(8, 0), before=self._content)
+
+    def _do_step(self):
+        step = self._step
+        if not step:
+            return
+        if step.speed:
+            self._set_speed(step.speed)
+        if step.act:
+            ok, msg = step.act()
+            self._set_status(msg, GREEN if ok else ORANGE)
+            self._ticker_until = time.time() + 3
+        self.refresh_all()
+
     # ── Speed controls ────────────────────────────────────────────────────────
     def _set_speed(self, idx: int):
         if idx > 0:
             self._resume_idx = idx
         self._speed_idx = idx
         self._update_speed_btns()
+        self._refresh_guide()
 
     def _bind_keys(self):
         """Space pauses, 1-5 set the speed, letters switch tabs."""
@@ -747,6 +835,10 @@ class GameScreen(tk.Frame):
                 self._panel_tick = 0
                 self._refresh_panel(self._active_tab)
         self._run_ticker()
+        # The guide looks again every game week, but never more than once a second.
+        if (self.state.guide and self.state.game_day - self._guide_day >= 7
+                and time.time() - self._guide_time > 1.0):
+            self._refresh_guide()
 
         self._loop_id = self.after(50, self._game_loop)
 
@@ -860,6 +952,7 @@ class GameScreen(tk.Frame):
 
     # ── Refresh ───────────────────────────────────────────────────────────────
     def refresh_all(self):
+        self._refresh_guide()
         self._update_topbar()
         self._refresh_map()
         if self._active_tab != 'map':
@@ -941,8 +1034,8 @@ class App(tk.Tk):
         scr.pack(fill='both', expand=True)
         self._current_screen = scr
 
-    def _start_game(self, name: str, hub: str, year: int, difficulty: str):
-        self._state  = new_game(name, hub, year, difficulty)
+    def _start_game(self, name: str, hub: str, year: int, difficulty: str, guided: bool = False):
+        self._state  = new_game(name, hub, year, difficulty, guide=guided)
         self._engine = GameEngine(self._state)
         self._show_game()
 

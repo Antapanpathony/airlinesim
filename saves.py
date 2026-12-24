@@ -7,8 +7,8 @@ from typing import List, Optional
 import economy
 import rivals as rv
 from data import get_aircraft
-from engine import (HISTORICAL_EVENTS, SAVE_VERSION, ActiveFlight, FinancialRecord, GameState,
-                    OwnedAircraft, Route, event_shock)
+from engine import (SAVE_VERSION, ActiveFlight, FinancialRecord, GameState,
+                    OwnedAircraft, Route, event_shock, history)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAVE_FILE = os.path.join(HERE, 'save.json')
@@ -117,7 +117,7 @@ def _upgrade_from_v1(s: GameState):
     for o in s.fleet:
         o.last_going = None
     s.rivals = rv.make_roster(s.hub_code, s.year, s.difficulty)
-    for ev in HISTORICAL_EVENTS:
+    for ev in history(s.difficulty):
         started = (ev.year - s.start_year) * 365.25
         if ev.year <= s.year and started + ev.days > s.game_day:
             s.shocks.append(event_shock(ev, started))

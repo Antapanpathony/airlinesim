@@ -22,6 +22,8 @@ The game spans eight distinct aircraft eras, featuring **63 real aircraft** (Wri
 - **Fares that matter**: passengers compare your price with the going rate and with your rivals
 - **History with teeth**: wars, oil shocks, 9/11 and COVID move demand and fuel for months or years
 - **Decisions**: strikes, film crews, suspicious charters and the olive memo
+- **A guide** that suggests the one move that helps most now, and does it when you press the button
+- **Five difficulties**, from Relaxed (milder crises, no bankruptcy) to Tycoon
 - **Goals** from your first flight to the last airline standing, with cash rewards
 - **Bank loans**, and 180 days to climb out of the red before the banks take over
 - **Fleet management** in bulk: buy, assign, refit, overhaul, or trade in many aircraft at once
@@ -64,6 +66,10 @@ chmod +x run.sh && ./run.sh
 
 ### 1. Start a New Game
 Choose your airline name, hub airport, starting year (1903–2040) and difficulty. The setup screen shows the aircraft and cash you get, and your best first route.
+
+New to it? Pick **Relaxed**, leave **Guide me through the first year** ticked and follow the green button. The **Guide** button in the top bar turns it on or off in any year.
+
+The one trap to know: aircraft on the same route share the same passengers. Spread them out. The game warns you before you overfill a route.
 
 ### 2. Open a Route
 Click a city on the map. The airport guide lists every destination with its demand, its rivals and the profit one of your aircraft would make there. **Open Route and Send Aircraft** does both at once.
@@ -117,6 +123,7 @@ airlinesim/
 ├── economy.py       # Fares, demand, fuel, running costs and historical shocks
 ├── rivals.py        # Computer-run airlines
 ├── story.py         # Goals and decisions
+├── guide.py         # The guide that suggests the next move
 ├── saves.py         # Saving, loading and upgrading old saves
 ├── data.py          # Aircraft database (63 aircraft) and 52-city airport database
 ├── world_outline.py # Coastlines (Natural Earth, public domain)
