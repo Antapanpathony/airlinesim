@@ -224,6 +224,22 @@ def sync_tree(tree: ttk.Treeview, rows):
             tree.move(iid, '', i)
 
 
+def dialog_open(widget) -> bool:
+    """True while a dialog, message box or dropdown list has hold of the input.
+
+    Asks Tk itself instead of calling grab_current(). On Linux, message boxes and
+    dropdown lists are windows that Tk makes on its own, tkinter has no object for
+    them, and grab_current() raises KeyError while one is open.
+    """
+    try:
+        holder = str(widget.tk.call('grab', 'current', str(widget)))
+        if not holder:
+            return False
+        return str(widget.tk.call('winfo', 'toplevel', holder)) != str(widget.winfo_toplevel())
+    except tk.TclError:                 # it closed while we were asking
+        return False
+
+
 def show_dialog(dlg: tk.Toplevel, parent, width=None, height=None):
     """Centre a dialog that was built while withdrawn, then show it modally.
 
