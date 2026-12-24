@@ -10,6 +10,7 @@ import random
 import sys
 import time
 import tkinter as tk
+import traceback
 from tkinter import messagebox, ttk
 
 # Ensure local modules are importable
@@ -26,7 +27,7 @@ from panels import (EventsPanel, FinancePanel, FleetPanel, ResearchPanel, Rivals
 from ui_theme import *
 
 APP_TITLE = 'Airline Empire  ·  1900 – 2050'
-VERSION   = '2.0'
+VERSION   = '2.0.1'
 
 # ─────────────────────────────────────────────────────────────────────────────
 # MAIN MENU SCREEN
@@ -322,6 +323,8 @@ class GameScreen(tk.Frame):
         self._last_tick = time.time()
         self._loop_id   = None
         self._popup_open = False
+        self._failures  = 0          # frames in a row that raised an error
+        self._reported  = set()      # errors already printed
         self._resume_idx = 1         # speed that Space goes back to
         self._panel_tick = 0
         self._ticker = []            # (kind, text) waiting for their turn on screen
@@ -797,23 +800,61 @@ class GameScreen(tk.Frame):
         self._game_loop()
 
     def _game_loop(self):
+        """Run one frame and book the next, whatever happened in this one."""
         if not self.winfo_exists():
             return
+        try:
+            carry_on = self._frame()
+            self._failures = 0
+        except Exception:
+            carry_on = self._frame_failed()
+        if carry_on:
+            self._loop_id = self.after(50, self._game_loop)
 
+    def _frame_failed(self) -> bool:
+        """Report an error without letting it stop the game clock for good.
+
+        A one-off is shrugged off. If it keeps happening the game pauses, so that a
+        broken frame cannot go on changing the airline, and the player can save.
+        """
+        try:
+            if not self.winfo_exists():
+                return False
+        except tk.TclError:                 # the whole window is gone
+            return False
+        kind, error, trace = sys.exc_info()
+        where = traceback.extract_tb(trace)[-1]
+        if (kind, where.filename, where.lineno) not in self._reported:
+            self._reported.add((kind, where.filename, where.lineno))
+            self._root().report_callback_exception(kind, error, trace)
+        self._popup_open = False
+        self._failures += 1
+        text = f'Something went wrong ({kind.__name__}). The game carries on; details are in the terminal.'
+        if self._failures >= 3 and self._speed_idx:
+            self._speed_idx = 0
+            self._update_speed_btns()
+            text = f'The game paused after an error ({kind.__name__}). Save now; details are in the terminal.'
+        if self._failures <= 3:
+            self._set_status(text, RED)
+            self._ticker_until = time.time() + 15
+        return True
+
+    def _frame(self) -> bool:
+        """Advance the clock and refresh the screen. False once this screen is done with."""
         now = time.time()
         dt_real = min(now - self._last_tick, 0.5)  # cap at 0.5s to avoid huge jumps
         self._last_tick = now
 
         # Hold the clock while a dialog is open, so nobody decides against the clock.
-        modal = self.grab_current() is not None and self.grab_current().winfo_toplevel() is not self.winfo_toplevel()
-        delta_hours = 0.0 if modal or self._popup_open else dt_real * _SPEED_GH[self._speed_idx]
+        held = self._popup_open or dialog_open(self)
+        delta_hours = 0.0 if held else dt_real * _SPEED_GH[self._speed_idx]
 
         if delta_hours > 0:
             result = self.engine.tick(delta_hours)
             self._ticker += result['toasts']
             if result['bankrupt']:
                 self._game_over()
-                return
+                return False
             if result['events']:
                 self._show_events_popup(result['events'])
             if self.state.pending_dilemma:
@@ -821,7 +862,7 @@ class GameScreen(tk.Frame):
             if self.state.year > 2050 and not self.state.finished:
                 self._show_finale()
             if not self.winfo_exists():
-                return
+                return False
             if self.state.year != self._autosaved_year:
                 self._autosaved_year = self.state.year
                 self._autosave()
@@ -839,8 +880,7 @@ class GameScreen(tk.Frame):
         if (self.state.guide and self.state.game_day - self._guide_day >= 7
                 and time.time() - self._guide_time > 1.0):
             self._refresh_guide()
-
-        self._loop_id = self.after(50, self._game_loop)
+        return True
 
     _TICKER_COLORS = {'warn': ORANGE, 'war': ORANGE, 'goal': GOLD, 'research': ACCENT2,
                       'rival': TEXT, 'market': TEXT}
